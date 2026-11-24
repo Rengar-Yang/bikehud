@@ -1,0 +1,594 @@
+package com.bikehud.nav
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Looper
+import android.view.View
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import com.amap.api.maps.AMap
+import com.amap.api.maps.CameraUpdateFactory
+import com.amap.api.maps.MapView
+import com.amap.api.maps.MapsInitializer
+import com.amap.api.maps.model.BitmapDescriptorFactory
+import com.amap.api.maps.model.LatLng as GLatLng
+import com.amap.api.maps.model.LatLngBounds
+import com.amap.api.maps.model.Marker
+import com.amap.api.maps.model.MarkerOptions
+import com.amap.api.maps.model.Polyline
+import com.amap.api.maps.model.PolylineOptions
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
+
+class MainActivity : AppCompatActivity() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var search: EditText
+    private lateinit var tipsBox: LinearLayout
+    private lateinit var placeName: TextView
+    private lateinit var meta: TextView
+    private lateinit var status: TextView
+    private lateinit var speedView: TextView
+    private lateinit var locate: View
+    private lateinit var card: View
+    private var mapView: MapView? = null
+    private var aMap: AMap? = null
+    private var meMarker: Marker? = null
+    private var destMarker: Marker? = null
+    private var line: Polyline? = null
+    private var myLoc: Location? = null
+    private var myGcj: LatLng? = null
+    private var destLng = Double.NaN
+    private var destLat = Double.NaN
+    private var destName = ""
+    private var follow = true
+    private var centered = false
+    private var riding = false
+    private var suppressSearch = false
+    private var searchJob: Job? = null
+    private var previewJob: Job? = null
+    private var activeRoute: RideRoute? = null
+    private var listening = false
+    private var mapState: Bundle? = null
+
+    private val ask = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+        if (granted.values.all { it }) startLocation()
+        else meta.text = "需要定位、蓝牙和通知权限"
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        mapState = savedInstanceState
+        setContentView(R.layout.activity_main)
+        search = findViewById(R.id.search)
+        tipsBox = findViewById(R.id.tips)
+        placeName = findViewById(R.id.placeName)
+        meta = findViewById(R.id.meta)
+        status = findViewById(R.id.status)
+        speedView = findViewById(R.id.speed)
+        locate = findViewById(R.id.locate)
+        card = findViewById(R.id.card)
+        status.text = NavService.statusText
+        findViewById<View>(R.id.settings).setOnClickListener { showKeys() }
+        findViewById<View>(R.id.connect).setOnClickListener { connectBoard() }
+        findViewById<View>(R.id.start).setOnClickListener { startNav() }
+        findViewById<View>(R.id.simulate).setOnClickListener { startSim() }
+        findViewById<View>(R.id.stop).setOnClickListener { stopNav() }
+        locate.setOnClickListener { recenter() }
+        val rateLabel = findViewById<TextView>(R.id.rateLabel)
+        val rateBar = findViewById<SeekBar>(R.id.rateBar)
+        fun applyRate(progress: Int) {
+            val rate = 1.0 + progress / 10.0
+            NavService.simRate = rate
+            rateLabel.text = "模拟 %.1f×".format(rate)
+        }
+        rateBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) = applyRate(progress)
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+        applyRate(rateBar.progress)
+        search.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (suppressSearch) return
+                scheduleSearch()
+            }
+        })
+        card.post { placeLocate() }
+        if (Prefs.privacyOk(this)) bootMap() else askPrivacy()
+    }
+
+    private fun askPrivacy() {
+        AlertDialog.Builder(this)
+            .setTitle("使用高德地图")
+            .setMessage("地图、搜索和骑行路线由高德提供。同意后才会加载地图。")
+            .setCancelable(false)
+            .setPositiveButton("同意") { _, _ ->
+                Prefs.setPrivacyOk(this, true)
+                bootMap()
+            }
+            .setNegativeButton("退出") { _, _ -> finish() }
+            .show()
+    }
+
+    private fun bootMap() {
+        MapsInitializer.updatePrivacyShow(this, true, true)
+        MapsInitializer.updatePrivacyAgree(this, true)
+        val key = Prefs.mapKey(this)
+        if (key.isNotEmpty()) MapsInitializer.setApiKey(key)
+        val holder = findViewById<FrameLayout>(R.id.mapHolder)
+        val view = MapView(this)
+        holder.addView(view, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        view.onCreate(mapState)
+        mapView = view
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) view.onResume()
+        val map = view.map
+        aMap = map
+        map.uiSettings.apply {
+            isZoomControlsEnabled = false
+            isCompassEnabled = false
+            isScaleControlsEnabled = true
+            isMyLocationButtonEnabled = false
+        }
+        map.setOnMapClickListener { point ->
+            pickDestination(point.longitude, point.latitude, null)
+        }
+        map.setOnMapLongClickListener { point ->
+            pickDestination(point.longitude, point.latitude, null)
+        }
+        map.setOnPOIClickListener { poi ->
+            val at = poi.coordinate
+            pickDestination(at.longitude, at.latitude, poi.name)
+        }
+        card.post {
+            map.uiSettings.setLogoBottomMargin(card.height + dp(8))
+        }
+        if (key.isEmpty()) meta.text = "点右上角填写地图 Key 后才能看到地图"
+        if (ensurePerms()) startLocation()
+    }
+
+    private fun scheduleSearch() {
+        searchJob?.cancel()
+        val word = search.text.toString().trim()
+        if (word.length < 1) {
+            tipsBox.visibility = View.GONE
+            return
+        }
+        searchJob = scope.launch {
+            kotlinx.coroutines.delay(320)
+            val key = Prefs.amapKey(this@MainActivity)
+            if (key.isBlank()) {
+                meta.text = "点右上角填写 Web 服务 Key 后才能搜索"
+                return@launch
+            }
+            val near = myGcj
+            val result = withContext(Dispatchers.IO) { runCatching { Amap.tips(key, word, near) } }
+            if (search.text.toString().trim() != word) return@launch
+            result.onSuccess { showTips(it) }
+                .onFailure { meta.text = it.message ?: "搜索失败" }
+        }
+    }
+
+    private fun showTips(places: List<Amap.Place>) {
+        tipsBox.removeAllViews()
+        if (places.isEmpty()) {
+            tipsBox.visibility = View.GONE
+            return
+        }
+        tipsBox.visibility = View.VISIBLE
+        for (place in places) {
+            val row = layoutInflater.inflate(R.layout.item_tip, tipsBox, false)
+            row.findViewById<TextView>(R.id.tipName).text = place.name
+            row.findViewById<TextView>(R.id.tipDetail).text = place.detail
+            row.setOnClickListener {
+                suppressSearch = true
+                search.setText(place.name)
+                search.setSelection(place.name.length)
+                suppressSearch = false
+                hideTips()
+                hideKeyboard()
+                setDestination(place.lng, place.lat, place.name)
+            }
+            tipsBox.addView(row)
+        }
+    }
+
+    private var lastPickAt = 0L
+
+    private fun pickDestination(lng: Double, lat: Double, name: String?) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val near = !destLng.isNaN() && Geo.haversine(lng, lat, destLng, destLat) < 35
+        if (near && now - lastPickAt < 400) {
+            if (!name.isNullOrBlank()) {
+                destName = name
+                placeName.text = name
+                destMarker?.title = name
+            }
+            return
+        }
+        lastPickAt = now
+        follow = false
+        hideTips()
+        hideKeyboard()
+        val title = if (name.isNullOrBlank()) "地图选点" else name
+        setDestination(lng, lat, title)
+        if (name.isNullOrBlank()) resolveName(lng, lat)
+    }
+
+    private fun setDestination(lng: Double, lat: Double, name: String) {
+        destLng = lng
+        destLat = lat
+        destName = name
+        placeName.text = name
+        val map = aMap ?: return
+        val pos = GLatLng(lat, lng)
+        val marker = destMarker
+        if (marker == null) {
+            destMarker = map.addMarker(MarkerOptions().position(pos).title(name).zIndex(3f))
+        } else {
+            marker.position = pos
+            marker.title = name
+        }
+        previewRoute()
+    }
+
+    private fun resolveName(lng: Double, lat: Double) {
+        val key = Prefs.amapKey(this)
+        if (key.isBlank()) return
+        scope.launch {
+            val name = withContext(Dispatchers.IO) {
+                runCatching { Amap.placeName(key, lng, lat) }.getOrDefault("地图选点")
+            }
+            if (lng != destLng || lat != destLat) return@launch
+            destName = name
+            placeName.text = name
+            destMarker?.title = name
+        }
+    }
+
+    private fun previewRoute() {
+        val me = myGcj
+        if (me == null || destLng.isNaN()) {
+            meta.text = "正在定位，定位后显示骑行路线"
+            return
+        }
+        val key = Prefs.amapKey(this)
+        if (key.isBlank()) {
+            meta.text = "点右上角填写 Web 服务 Key 后才能规划路线"
+            return
+        }
+        meta.text = "正在规划骑行路线"
+        val lng = destLng
+        val lat = destLat
+        previewJob?.cancel()
+        previewJob = scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { Amap.bicycle(key, me, LatLng(lng, lat)) }
+            }
+            if (lng != destLng || lat != destLat) return@launch
+            result.onSuccess { route ->
+                activeRoute = route
+                refreshRouteLine(true)
+                val km = route.distanceM / 1000.0
+                val min = (route.durationSec / 60.0).roundToInt().coerceAtLeast(1)
+                meta.text = "%.1f 公里 · 骑行约 %d 分钟".format(km, min)
+            }.onFailure {
+                line?.remove()
+                line = null
+                meta.text = it.message ?: "规划失败"
+            }
+        }
+    }
+
+    private fun refreshRouteLine(fitCamera: Boolean) {
+        val route = activeRoute ?: return
+        val me = myGcj
+        val points = if (me == null) route.points else route.ahead(me.lng, me.lat)
+        drawRoute(points)
+        if (fitCamera) fit(points)
+    }
+
+    private fun drawRoute(points: List<LatLng>) {
+        val map = aMap ?: return
+        if (points.size < 2) return
+        val opts = points.map { GLatLng(it.lat, it.lng) }
+        val existing = line
+        if (existing == null) {
+            line = map.addPolyline(
+                PolylineOptions().addAll(opts).width(14f).color(Color.parseColor("#FF2F6A"))
+            )
+        } else {
+            existing.points = opts
+        }
+    }
+
+    private fun fit(points: List<LatLng>) {
+        val map = aMap ?: return
+        if (points.isEmpty()) return
+        val bounds = LatLngBounds.builder()
+        points.forEach { bounds.include(GLatLng(it.lat, it.lng)) }
+        myGcj?.let { bounds.include(GLatLng(it.lat, it.lng)) }
+        map.animateCamera(
+            CameraUpdateFactory.newLatLngBoundsRect(
+                bounds.build(),
+                dp(48),
+                dp(48),
+                dp(120),
+                card.height + dp(24)
+            )
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startLocation() {
+        if (listening) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return
+        val lm = getSystemService(LocationManager::class.java)
+        if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 500L, 0f, locationListener, Looper.getMainLooper())
+        }
+        if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+            lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 2000L, 0f, locationListener, Looper.getMainLooper())
+        }
+        val last = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+            ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+        if (last != null) locationListener.onLocationChanged(last)
+        listening = true
+    }
+
+    private val locationListener = LocationListener { loc ->
+        if (loc.latitude == 0.0 && loc.longitude == 0.0) return@LocationListener
+        if (NavService.simulating) return@LocationListener
+        val prev = myLoc
+        if (prev != null && loc.provider != LocationManager.GPS_PROVIDER && prev.provider == LocationManager.GPS_PROVIDER) {
+            val age = android.os.SystemClock.elapsedRealtimeNanos() - prev.elapsedRealtimeNanos
+            if (age in 0..20_000_000_000L) return@LocationListener
+        }
+        val first = myGcj == null
+        myLoc = loc
+        myGcj = Geo.wgsToGcj(loc.longitude, loc.latitude)
+        if (loc.provider == LocationManager.GPS_PROVIDER && loc.hasSpeed() && loc.speed >= 0f) {
+            speedView.text = "%.1f".format(loc.speed * 3.6)
+        }
+        val map = aMap ?: return@LocationListener
+        val fix = myGcj ?: return@LocationListener
+        val pos = GLatLng(fix.lat, fix.lng)
+        val marker = meMarker
+        if (marker == null) {
+            meMarker = map.addMarker(
+                MarkerOptions().position(pos).anchor(0.5f, 0.5f).icon(BitmapDescriptorFactory.fromBitmap(dot())).zIndex(4f)
+            )
+        } else {
+            marker.position = pos
+        }
+        if (!centered) {
+            map.moveCamera(CameraUpdateFactory.newLatLngZoom(pos, 16f))
+            centered = true
+        } else if (follow && riding) {
+            map.moveCamera(CameraUpdateFactory.newLatLng(pos))
+        }
+        if (first && !destLng.isNaN() && activeRoute == null) previewRoute()
+        refreshRouteLine(false)
+    }
+
+    private fun recenter() {
+        follow = true
+        val loc = myGcj ?: return
+        aMap?.animateCamera(CameraUpdateFactory.newLatLngZoom(GLatLng(loc.lat, loc.lng), 16f))
+    }
+
+    private fun startNav() {
+        hideTips()
+        if (Prefs.amapKey(this).isBlank()) {
+            meta.text = "请先填写 Web 服务 Key"
+            showKeys()
+            return
+        }
+        if (destLng.isNaN()) {
+            meta.text = "先搜索或在地图上点一个目的地"
+            return
+        }
+        if (!ensurePerms()) return
+        riding = true
+        follow = true
+        meta.text = "正在导航，定位发往码表"
+        (findViewById<View>(R.id.start) as TextView).text = "导航中"
+        val intent = Intent(this, NavService::class.java).setAction(NavService.ACTION_NAV)
+        intent.putExtra(NavService.EXTRA_DEST, "$destLng,$destLat")
+        intent.putExtra(NavService.EXTRA_NAME, destName)
+        ContextCompat.startForegroundService(this, intent)
+    }
+
+    private fun startSim() {
+        hideTips()
+        if (Prefs.amapKey(this).isBlank()) {
+            meta.text = "请先填写 Web 服务 Key"
+            showKeys()
+            return
+        }
+        if (destLng.isNaN()) {
+            meta.text = "先搜索或在地图上点一个目的地"
+            return
+        }
+        if (myGcj == null) {
+            meta.text = "还没有定位，模拟需要当前位置当起点"
+            return
+        }
+        if (!ensurePerms()) return
+        riding = true
+        follow = true
+        meta.text = "模拟全程，拖动滑条可以改速度"
+        (findViewById<View>(R.id.simulate) as TextView).text = "模拟中"
+        val intent = Intent(this, NavService::class.java).setAction(NavService.ACTION_SIM)
+        intent.putExtra(NavService.EXTRA_DEST, "$destLng,$destLat")
+        intent.putExtra(NavService.EXTRA_NAME, destName)
+        ContextCompat.startForegroundService(this, intent)
+    }
+
+    private fun connectBoard() {
+        if (!ensurePerms()) return
+        ContextCompat.startForegroundService(
+            this,
+            Intent(this, NavService::class.java).setAction(NavService.ACTION_CONNECT)
+        )
+    }
+
+    private fun stopNav() {
+        riding = false
+        (findViewById<View>(R.id.start) as TextView).text = "开始导航"
+        (findViewById<View>(R.id.simulate) as TextView).text = "模拟全程"
+        startService(Intent(this, NavService::class.java).setAction(NavService.ACTION_STOP))
+        status.text = "已结束"
+    }
+
+    private fun showKeys() {
+        val view = layoutInflater.inflate(R.layout.dialog_keys, null)
+        val mapInput = view.findViewById<EditText>(R.id.mapKeyInput)
+        val webInput = view.findViewById<EditText>(R.id.webKeyInput)
+        mapInput.setText(Prefs.mapKey(this))
+        webInput.setText(Prefs.amapKey(this))
+        AlertDialog.Builder(this)
+            .setTitle("高德 Key")
+            .setView(view)
+            .setPositiveButton("保存") { _, _ ->
+                val mapChanged = mapInput.text.toString().trim() != Prefs.mapKey(this)
+                Prefs.setMapKey(this, mapInput.text.toString())
+                Prefs.setAmapKey(this, webInput.text.toString())
+                if (mapChanged) recreate()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun hideTips() {
+        tipsBox.visibility = View.GONE
+    }
+
+    private fun hideKeyboard() {
+        val imm = getSystemService(InputMethodManager::class.java)
+        imm.hideSoftInputFromWindow(search.windowToken, 0)
+        search.clearFocus()
+    }
+
+    private fun placeLocate() {
+        val lp = locate.layoutParams as FrameLayout.LayoutParams
+        lp.bottomMargin = card.height + dp(16)
+        locate.layoutParams = lp
+    }
+
+    private fun ensurePerms(): Boolean {
+        val missing = needed().filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) return true
+        ask.launch(missing.toTypedArray())
+        return false
+    }
+
+    private fun needed(): List<String> {
+        val list = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+        if (Build.VERSION.SDK_INT >= 31) {
+            list += Manifest.permission.BLUETOOTH_SCAN
+            list += Manifest.permission.BLUETOOTH_CONNECT
+        }
+        if (Build.VERSION.SDK_INT >= 33) list += Manifest.permission.POST_NOTIFICATIONS
+        return list
+    }
+
+    private fun dot(): Bitmap {
+        val size = dp(28)
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.color = Color.WHITE
+        canvas.drawCircle(size / 2f, size / 2f, size / 2f - 1f, paint)
+        paint.color = Color.parseColor("#2F6BFF")
+        canvas.drawCircle(size / 2f, size / 2f, size / 3.4f, paint)
+        return bitmap
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    override fun onResume() {
+        super.onResume()
+        mapView?.onResume()
+        NavService.listener = { status.text = it }
+        NavService.routeListener = { ride ->
+            activeRoute = ride
+            refreshRouteLine(false)
+        }
+        NavService.simListener = sim@{ point, spd ->
+            speedView.text = "%.0f".format(spd)
+            val map = aMap ?: return@sim
+            val pos = GLatLng(point.lat, point.lng)
+            val marker = meMarker
+            if (marker == null) {
+                meMarker = map.addMarker(
+                    MarkerOptions().position(pos).anchor(0.5f, 0.5f).icon(BitmapDescriptorFactory.fromBitmap(dot())).zIndex(4f)
+                )
+            } else {
+                marker.position = pos
+            }
+            if (follow) map.moveCamera(CameraUpdateFactory.newLatLng(pos))
+            activeRoute?.let { drawRoute(it.ahead(point.lng, point.lat)) }
+        }
+        status.text = NavService.statusText
+    }
+
+    override fun onPause() {
+        NavService.listener = null
+        NavService.routeListener = null
+        NavService.simListener = null
+        mapView?.onPause()
+        super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        mapView?.onSaveInstanceState(outState)
+    }
+
+    override fun onDestroy() {
+        searchJob?.cancel()
+        previewJob?.cancel()
+        scope.cancel()
+        if (listening) {
+            getSystemService(LocationManager::class.java).removeUpdates(locationListener)
+        }
+        mapView?.onDestroy()
+        super.onDestroy()
+    }
+}

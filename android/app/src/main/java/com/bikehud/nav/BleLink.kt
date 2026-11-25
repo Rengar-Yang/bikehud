@@ -16,6 +16,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import java.util.UUID
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
@@ -39,33 +40,41 @@ class BleLink(private val context: Context, private val onStatus: (String) -> Un
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                DevLog.i("BLE", "已连接 status=$status，请求 MTU")
                 onStatus("已连接，协商传输")
                 g.requestMtu(247)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 ready.set(false)
                 characteristic = null
+                DevLog.w("BLE", "已断开 status=$status")
                 onStatus("蓝牙已断开")
             }
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) this@BleLink.mtu = mtu
+            DevLog.i("BLE", "MTU=$mtu status=$status")
             g.discoverServices()
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             val ch = g.getService(serviceUuid)?.getCharacteristic(charUuid)
             if (ch == null) {
+                DevLog.e("BLE", "没有 FFE0/FFE1 服务 status=$status")
                 onStatus("没有找到码表服务")
                 return
             }
             characteristic = ch
             g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
             ready.set(true)
+            DevLog.i("BLE", "码表就绪 mtu=$mtu")
             onStatus("码表已就绪")
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                DevLog.w("BLE", "写入回调失败 status=$status")
+            }
             wrote.release()
         }
     }
@@ -76,6 +85,7 @@ class BleLink(private val context: Context, private val onStatus: (String) -> Un
         val adapter = manager?.adapter ?: throw IllegalStateException("这台手机没有蓝牙")
         if (!adapter.isEnabled) throw IllegalStateException("请先打开蓝牙")
         disconnect()
+        DevLog.i("BLE", "开始搜索 BikeHud")
         onStatus("正在搜索 BikeHud")
         val found = adapter.bluetoothLeScanner ?: throw IllegalStateException("无法扫描蓝牙")
         scanner = found
@@ -140,6 +150,34 @@ class BleLink(private val context: Context, private val onStatus: (String) -> Un
         characteristic = null
     }
 
+    /** 阻塞等待 GATT 就绪（码表服务发现完成）。 */
+    fun awaitReady(timeoutMs: Long): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (ready.get()) return true
+            try {
+                Thread.sleep(100)
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
+        return ready.get()
+    }
+
+    /** SoftAP 冲断后重连；成功返回 true。 */
+    @SuppressLint("MissingPermission")
+    fun reconnect(timeoutMs: Long = 15000L): Boolean {
+        if (ready.get()) return true
+        DevLog.w("BLE", "尝试重连…")
+        try {
+            connect()
+        } catch (e: Exception) {
+            DevLog.e("BLE", "重连启动失败: ${e.message}")
+            return false
+        }
+        return awaitReady(timeoutMs)
+    }
+
     @SuppressLint("MissingPermission")
     fun write(data: ByteArray, withResponse: Boolean) {
         synchronized(writeLock) {
@@ -161,9 +199,13 @@ class BleLink(private val context: Context, private val onStatus: (String) -> Un
             @Suppress("DEPRECATION")
             g.writeCharacteristic(c)
         }
-        if (!ok) throw IllegalStateException("蓝牙写入失败")
+        if (!ok) {
+            DevLog.e("BLE", "writeCharacteristic 返回失败 len=${data.size}")
+            throw IllegalStateException("蓝牙写入失败")
+        }
         val wait = if (withResponse) 1500L else 40L
         if (!wrote.tryAcquire(wait, TimeUnit.MILLISECONDS) && withResponse) {
+            DevLog.e("BLE", "写确认超时 len=${data.size} mtu=$mtu")
             throw IllegalStateException("码表没有确认这帧地图")
         }
         }

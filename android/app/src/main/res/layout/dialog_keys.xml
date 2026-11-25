@@ -36,5 +36,24 @@
             android:hint="Web 服务 Key"
             android:inputType="text"
             android:singleLine="true" />
+
+        <CheckBox
+            android:id="@+id/devMode"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="开发者模式（完整日志与报错）"
+            android:textColor="#1F2329" />
+
+        <TextView
+            android:id="@+id/openLogs"
+            android:layout_width="match_parent"
+            android:layout_height="40dp"
+            android:layout_marginTop="6dp"
+            android:background="#EEF2F6"
+            android:gravity="center"
+            android:text="查看运行日志"
+            android:textColor="#2F6BFF"
+            android:textSize="15sp" />
     </LinearLayout>
 </ScrollView>

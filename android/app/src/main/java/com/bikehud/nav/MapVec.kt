@@ -24,20 +24,42 @@ object MapVec {
     fun build(center: LatLng, route: RideRoute?, amapKey: String): Packet {
         val spots = samples(center, route)
         val elements = fetchElements(spots)
-        val names = ArrayList<Pair<LatLng, String>>()
+        val icons = ArrayList<Amap.MapIcon>()
         if (amapKey.isNotBlank()) {
-            val named = ArrayList<LatLng>()
-            named.add(center)
-            if (spots.size > 2) named.add(spots[spots.size / 2])
-            named.add(spots.last())
-            for (spot in named.distinctBy { "${it.lng.roundToInt()},${it.lat.roundToInt()}" }) {
+            /* 只在当前位置与前方一点拉 POI，加快下载；红绿灯优先多 spot */
+            val iconSpots = ArrayList<LatLng>()
+            iconSpots.add(center)
+            if (spots.size > 1) iconSpots.add(spots[minOf(1, spots.lastIndex)])
+            if (spots.size > 3) iconSpots.add(spots[spots.size / 2])
+            for (spot in iconSpots.distinctBy { "${(it.lng * 200).toInt()},${(it.lat * 200).toInt()}" }) {
                 try {
-                    names.addAll(Amap.landmarkNames(amapKey, spot))
+                    icons.addAll(Amap.mapIcons(amapKey, spot))
                 } catch (_: Exception) {
                 }
             }
         }
-        return pack(center, route, elements, names)
+        return pack(center, route, elements, emptyList(), icons)
+    }
+
+    /** 仅路线，立刻发到码表，等完整底图。 */
+    fun buildRouteOnly(center: LatLng, route: RideRoute?): Packet {
+        val buf = java.io.ByteArrayOutputStream(2048)
+        var roads = 0
+        var stored = 0
+        val line = routeSlice(route, center)
+        if (line.size >= 2) {
+            var start = 0
+            while (start < line.size - 1 && roads < 40) {
+                val n = minOf(40, line.size - start)
+                if (n < 2) break
+                if (!emit(buf, CLS_ROUTE, line.subList(start, start + n))) break
+                roads++
+                stored += n
+                if (start + n >= line.size) break
+                start += n - 1
+            }
+        }
+        return Packet(buf.toByteArray(), roads, stored, roads > 0)
     }
 
     private class Shape(val cls: Int, val pts: List<Pair<Double, Double>>, val near: Double)
@@ -94,24 +116,30 @@ object MapVec {
             sb.append("way[\"waterway\"](around:900,$lat,$lon);")
             sb.append("way[\"leisure\"~\"park|garden|pitch|playground\"](around:800,$lat,$lon);")
             sb.append("way[\"landuse\"~\"grass|forest|meadow|recreation_ground|residential|commercial\"](around:800,$lat,$lon);")
-            if (buildings) sb.append("way[\"building\"](around:480,$lat,$lon);")
-            sb.append("node[\"name\"][\"amenity\"](around:650,$lat,$lon);")
-            sb.append("node[\"name\"][\"tourism\"](around:800,$lat,$lon);")
-            sb.append("node[\"name\"][\"leisure\"](around:800,$lat,$lon);")
+            if (buildings) sb.append("way[\"building\"](around:420,$lat,$lon);")
+            /* OSM 红绿灯；地名节点不拉，屏上不叠汉字且能加快 Overpass */
+            sb.append("node[\"highway\"=\"traffic_signals\"](around:1000,$lat,$lon);")
         }
         sb.append(");out geom;")
         return sb.toString()
     }
 
-    private fun pack(center: LatLng, route: RideRoute?, elements: JSONArray?, amapNames: List<Pair<LatLng, String>>): Packet {
+    private fun pack(
+        center: LatLng,
+        route: RideRoute?,
+        elements: JSONArray?,
+        amapNames: List<Pair<LatLng, String>>,
+        amapIcons: List<Amap.MapIcon>
+    ): Packet {
         val cosLat = cos(Math.toRadians(center.lat))
         val shapes = ArrayList<Shape>()
         val labels = ArrayList<Triple<Double, Double, String>>()
+        val osmIcons = ArrayList<Triple<Double, Double, Int>>()
         if (elements != null) {
             for (i in 0 until elements.length()) {
                 val el = elements.optJSONObject(i) ?: continue
                 when (el.optString("type")) {
-                    "node" -> readNode(el, center, cosLat, labels)
+                    "node" -> readNode(el, center, cosLat, labels, osmIcons)
                     "way" -> readWay(el, center, cosLat, shapes)
                 }
             }
@@ -119,6 +147,19 @@ object MapVec {
         for ((at, name) in amapNames) {
             val (e, n) = meters(at, center, cosLat)
             if (e * e + n * n < 24000.0 * 24000.0) labels.add(Triple(e, n, name))
+        }
+        val iconPts = ArrayList<Triple<Double, Double, Int>>()
+        val iconSeen = HashSet<String>()
+        fun addIcon(e: Double, n: Double, kind: Int) {
+            if (e * e + n * n >= 24000.0 * 24000.0) return
+            val key = "$kind:${(e / 8).roundToInt()}:${(n / 8).roundToInt()}"
+            if (!iconSeen.add(key)) return
+            iconPts.add(Triple(e, n, kind))
+        }
+        for ((e, n, kind) in osmIcons) addIcon(e, n, kind)
+        for (icon in amapIcons) {
+            val (e, n) = meters(icon.at, center, cosLat)
+            addIcon(e, n, icon.kind)
         }
         val dest = route?.points?.lastOrNull()?.let { meters(it, center, cosLat) }
         val blocks = pick(shapes, CLS_BLOCK, 36, 24, dest)
@@ -134,6 +175,20 @@ object MapVec {
         var roads = 0
         var stored = 0
         var basemap = false
+        /* 路线最先写入，保证屏上先有导航线 */
+        val line = routeSlice(route, center)
+        if (line.size >= 2) {
+            var start = 0
+            while (start < line.size - 1) {
+                val n = minOf(40, line.size - start)
+                if (n < 2) break
+                if (!emit(buf, CLS_ROUTE, line.subList(start, start + n))) break
+                roads++
+                stored += n
+                if (start + n >= line.size) break
+                start += n - 1
+            }
+        }
         for (shape in chosen) {
             if (roads >= 560 || stored >= 3600) break
             val area = shape.cls == CLS_BUILDING || shape.cls == CLS_PARK || shape.cls == CLS_WATER || shape.cls == CLS_BLOCK
@@ -162,34 +217,26 @@ object MapVec {
                 }
             }
         }
-        val line = routeSlice(route, center)
-        if (line.size >= 2) {
-            var start = 0
-            while (start < line.size - 1) {
-                val n = minOf(40, line.size - start)
-                if (n < 2) break
-                if (!emit(buf, CLS_ROUTE, line.subList(start, start + n))) break
-                roads++
-                stored += n
-                if (start + n >= line.size) break
-                start += n - 1
-            }
-        }
-        var seen = HashSet<String>()
-        val named = labels
-            .sortedBy { it.first * it.first + it.second * it.second }
-            .filter { seen.add(it.third) }
-            .take(24)
-        for ((e, n, name) in named) {
-            val bytes = utf8Cut(name, 12)
-            if (bytes.isEmpty()) continue
-            if (buf.size() + 7 + bytes.size > 47000 || roads >= 630) break
-            buf.write(CLS_LABEL)
+        /* 先写图标（红绿灯优先），再写少量地名；屏上不叠地名，但保留不占图标名额 */
+        val icons = iconPts
+            .filter { it.third == 21 || it.third == 24 || it.third == 25 }
+            .sortedWith(
+                compareBy<Triple<Double, Double, Int>> {
+                    when (it.third) {
+                        21 -> 0
+                        24 -> 1
+                        else -> 2
+                    }
+                }.thenBy { it.first * it.first + it.second * it.second }
+            )
+            .take(64)
+        for ((e, n, kind) in icons) {
+            if (buf.size() + 7 > 47000 || roads >= 630) break
+            buf.write(kind)
             buf.write(1)
             putI16(buf, e.roundToInt())
             putI16(buf, n.roundToInt())
-            buf.write(bytes.size)
-            buf.write(bytes)
+            buf.write(0)
             roads++
             basemap = true
         }
@@ -209,16 +256,26 @@ object MapVec {
         return out.toList()
     }
 
-    private fun readNode(el: JSONObject, center: LatLng, cosLat: Double, labels: MutableList<Triple<Double, Double, String>>) {
+    private fun readNode(
+        el: JSONObject,
+        center: LatLng,
+        cosLat: Double,
+        labels: MutableList<Triple<Double, Double, String>>,
+        icons: MutableList<Triple<Double, Double, Int>>
+    ) {
         val tags = el.optJSONObject("tags") ?: return
-        val name = tags.optString("name").ifBlank { tags.optString("name:zh") }.trim()
-        if (name.length < 2) return
         val lat = el.optDouble("lat", Double.NaN)
         val lon = el.optDouble("lon", Double.NaN)
         if (lat.isNaN() || lon.isNaN()) return
         val gcj = Geo.wgsToGcj(lon, lat)
         val (e, n) = meters(gcj, center, cosLat)
         if (e * e + n * n > 20000.0 * 20000.0) return
+        if (tags.optString("highway") == "traffic_signals") {
+            icons.add(Triple(e, n, 21))
+            return
+        }
+        val name = tags.optString("name").ifBlank { tags.optString("name:zh") }.trim()
+        if (name.length < 2) return
         labels.add(Triple(e, n, name))
     }
 
@@ -501,6 +558,7 @@ object MapVec {
     private const val CLS_BLOCK = 13
     private const val CLS_STREAM = 15
     private const val CLS_LABEL = 20
+    // 21 红绿灯 22 摄像头 23 测速/限速 24 地铁 25 超市 —— 与固件 CLS_ICON_* 一致
 
     private val HIGHWAYS = setOf(
         "motorway", "motorway_link", "trunk", "trunk_link",

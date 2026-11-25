@@ -248,6 +248,8 @@ object Amap {
         return RideRoute(distance, duration, pts, cum, steps)
     }
 
+    data class MapIcon(val at: LatLng, val kind: Int)
+
     /** 高德周边兴趣点，用来在码表上写中文地名。坐标已经是 GCJ-02。 */
     fun landmarkNames(key: String, center: LatLng): List<Pair<LatLng, String>> {
         if (key.isBlank()) return emptyList()
@@ -275,6 +277,50 @@ object Amap {
             val lng = xy.getOrNull(0)?.toDoubleOrNull() ?: continue
             val lat = xy.getOrNull(1)?.toDoubleOrNull() ?: continue
             out.add(LatLng(lng, lat) to name)
+        }
+        return out
+    }
+
+    /**
+     * 码表只画：红绿灯(21) / 地铁站(24) / 超市(25)。
+     */
+    fun mapIcons(key: String, center: LatLng): List<MapIcon> {
+        if (key.isBlank()) return emptyList()
+        data class Q(val types: String, val keywords: String, val fixedKind: Int, val radius: Int)
+        val queries = listOf(
+            Q("180400", "", 21, 2000),
+            Q("", "红绿灯", 21, 2000),
+            Q("150500|150700", "", 24, 1800),
+            Q("060400", "", 25, 1600)
+        )
+        val out = ArrayList<MapIcon>()
+        val seen = HashSet<String>()
+        for (q in queries) {
+            val sb = StringBuilder("https://restapi.amap.com/v3/place/around?location=")
+            sb.append(String.format(Locale.US, "%.6f,%.6f", center.lng, center.lat))
+            sb.append("&radius=").append(q.radius)
+            sb.append("&offset=50&page=1&extensions=base&sortrule=distance&key=").append(enc(key))
+            if (q.types.isNotBlank()) sb.append("&types=").append(enc(q.types))
+            if (q.keywords.isNotBlank()) sb.append("&keywords=").append(enc(q.keywords))
+            val root = try {
+                JSONObject(getText(sb.toString()))
+            } catch (_: Exception) {
+                continue
+            }
+            if (root.optString("status") != "1") continue
+            val arr = root.optJSONArray("pois") ?: continue
+            for (i in 0 until arr.length()) {
+                val poi = arr.optJSONObject(i) ?: continue
+                val kind = q.fixedKind
+                val loc = poi.optString("location")
+                if (!loc.contains(",")) continue
+                val xy = loc.split(",")
+                val lng = xy.getOrNull(0)?.toDoubleOrNull() ?: continue
+                val lat = xy.getOrNull(1)?.toDoubleOrNull() ?: continue
+                val dedupe = "$kind:${(lng * 5000).toInt()}:${(lat * 5000).toInt()}"
+                if (!seen.add(dedupe)) continue
+                out.add(MapIcon(LatLng(lng, lat), kind))
+            }
         }
         return out
     }

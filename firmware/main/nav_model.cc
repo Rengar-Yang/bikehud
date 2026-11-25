@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "wifi_map.h"
 
 static const char *TAG = "nav";
 
@@ -20,6 +21,8 @@ static struct {
     uint32_t remain_m;
     uint16_t eta_min;
     uint8_t maneuver;
+    uint8_t local_hour;
+    bool hour_valid;
     double lat;
     double lng;
     char name[32];
@@ -32,6 +35,7 @@ static struct {
     uint32_t filled;
     bool corrupt;
     vec_geom_t *live;
+    uint32_t geom_epoch;
 } s;
 
 static vec_geom_t *scratch;
@@ -105,6 +109,10 @@ static void on_nav(const uint8_t *data, uint16_t len)
     s.maneuver = data[15];
     s.lat = (int32_t)rd_u32(data + 16) / 1e7;
     s.lng = (int32_t)rd_u32(data + 20) / 1e7;
+    if (data[24] <= 23) {
+        s.local_hour = data[24];
+        s.hour_valid = true;
+    }
     memcpy(s.name, data + 25, 31);
     s.name[31] = 0;
 }
@@ -122,7 +130,7 @@ static bool parse_geom(const uint8_t *buf, uint32_t len)
     while (i + 2 <= len && nroad < VEC_MAX_ROADS) {
         uint8_t cls = buf[i++];
         uint8_t n = buf[i++];
-        if (cls == CLS_LABEL) {
+        if (cls == CLS_LABEL || (cls >= CLS_ICON_LIGHT && cls <= CLS_ICON_SHOP)) {
             if (n != 1 || i + 5 > len) {
                 return false;
             }
@@ -133,12 +141,14 @@ static bool parse_geom(const uint8_t *buf, uint32_t len)
             if (nlen >= VEC_LABEL_CHARS || i + nlen > len) {
                 return false;
             }
-            if (nlabel < VEC_MAX_LABELS) {
+            /* 地图只保留红绿灯/地铁/超市；地名标签不进标签表，省名额给图标 */
+            bool keep_icon = (cls == CLS_ICON_LIGHT || cls == CLS_ICON_SUBWAY || cls == CLS_ICON_SHOP);
+            if (keep_icon && nlabel < VEC_MAX_LABELS) {
                 vec_label_t *lab = &g->labels[nlabel++];
                 lab->e = e;
                 lab->n = north;
-                memcpy(lab->name, buf + i, nlen);
-                lab->name[nlen] = 0;
+                lab->kind = cls;
+                lab->name[0] = 0;
             }
             i += nlen;
             continue;
@@ -170,7 +180,8 @@ static bool parse_geom(const uint8_t *buf, uint32_t len)
     vec_geom_t *tmp = s.live;
     s.live = scratch;
     scratch = tmp;
-    ESP_LOGI(TAG, "map roads %d points %d names %d", nroad, npt, nlabel);
+    s.geom_epoch++;
+    ESP_LOGI(TAG, "map roads %d points %d icons %d epoch %u", nroad, npt, nlabel, (unsigned)s.geom_epoch);
     return true;
 }
 
@@ -233,6 +244,17 @@ void nav_on_packet(const uint8_t *data, uint16_t len)
     if (data == NULL || len == 0) {
         return;
     }
+    /* WiFi 启停在锁外，避免阻塞 BLE 回调 */
+    if (data[0] == 0x10) {
+        ESP_LOGI(TAG, "BLE cmd SoftAP ON (0x10)");
+        wifi_map_start();
+        return;
+    }
+    if (data[0] == 0x11) {
+        ESP_LOGI(TAG, "BLE cmd SoftAP OFF (0x11)");
+        wifi_map_stop();
+        return;
+    }
     xSemaphoreTake(s.mu, portMAX_DELAY);
     switch (data[0]) {
     case 0x01:
@@ -263,6 +285,8 @@ void nav_copy_view(nav_view_t *out)
     out->remain_m = s.remain_m;
     out->eta_min = s.eta_min;
     out->maneuver = s.maneuver;
+    out->local_hour = s.local_hour;
+    out->hour_valid = s.hour_valid;
     out->lat = s.lat;
     out->lng = s.lng;
     memcpy(out->name, s.name, sizeof(out->name));
@@ -276,6 +300,32 @@ bool nav_copy_geom(vec_geom_t *out)
     if (out != NULL && s.live != NULL && s.live->ok) {
         memcpy(out, s.live, sizeof(*out));
         ok = true;
+    }
+    xSemaphoreGive(s.mu);
+    return ok;
+}
+
+uint32_t nav_geom_epoch(void)
+{
+    xSemaphoreTake(s.mu, portMAX_DELAY);
+    uint32_t e = s.geom_epoch;
+    xSemaphoreGive(s.mu);
+    return e;
+}
+
+bool nav_install_vector(const uint8_t *data, uint32_t len, double lat, double lng)
+{
+    if (data == NULL || len < 4 || len > VEC_MAX_BYTES) {
+        return false;
+    }
+    bool ok = false;
+    xSemaphoreTake(s.mu, portMAX_DELAY);
+    s.meta_lat = lat;
+    s.meta_lng = lng;
+    s.have_meta = true;
+    ok = parse_geom(data, len);
+    if (!ok) {
+        ESP_LOGW(TAG, "wifi map parse failed");
     }
     xSemaphoreGive(s.mu);
     return ok;

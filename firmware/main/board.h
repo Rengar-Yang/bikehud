@@ -21,10 +21,15 @@
 #define VIEW_W 240
 #define VIEW_H 240
 
-/* 一帧地图：道路、街区、水系、建筑和地名。 */
+/* 一帧地图：道路、街区、水系、建筑、地名和图标点。 */
 #define VEC_MAX_PTS 4200
 #define VEC_MAX_ROADS 640
-#define VEC_MAX_LABELS 24
+#define VEC_MAX_LABELS 80
 #define VEC_LABEL_CHARS 19
 #define VEC_MAX_BYTES (48 * 1024)
 #define CLS_LABEL 20
+#define CLS_ICON_LIGHT 21
+#define CLS_ICON_CAMERA 22
+#define CLS_ICON_SPEED 23
+#define CLS_ICON_SUBWAY 24
+#define CLS_ICON_SHOP 25

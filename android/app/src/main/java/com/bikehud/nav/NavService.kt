@@ -54,6 +54,8 @@ class NavService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        DevLog.enabled = Prefs.devMode(this)
+        DevLog.i("Nav", "NavService onCreate")
         ble = BleLink(applicationContext, ::postBle)
         startInForeground("准备导航")
         val pm = getSystemService(PowerManager::class.java)
@@ -168,6 +170,7 @@ class NavService : Service() {
                 try {
                     tick()
                 } catch (e: Exception) {
+                    DevLog.e("Nav", "tick异常", e)
                     post(e.message ?: "导航中断")
                 }
                 delay(250)
@@ -183,7 +186,15 @@ class NavService : Service() {
             maybeRoute(loc)
         }
         val here = simPoint ?: loc?.let { gcj(it) } ?: return
-        if (ble.ready.get() && ble.mtu >= 64) sendNav(here, loc)
+        if (ble.ready.get()) {
+            try {
+                sendNav(here, loc)
+            } catch (e: Exception) {
+                DevLog.e("Nav", "sendNav失败: ${e.message}")
+            }
+        } else if (SystemClock.elapsedRealtime() % 4000L < 300L) {
+            DevLog.d("Nav", "tick: BLE未就绪 mtu=${ble.mtu}")
+        }
         maybeMap(here)
     }
 
@@ -269,19 +280,27 @@ class NavService : Service() {
             ride.distanceM > 1 -> (ride.durationSec * (remain / ride.distanceM) / 60.0).roundToInt()
             else -> 0
         }
+        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        val maneuver = progress?.maneuver ?: 1
         val packet = Proto.nav(
             speedX10 = (speedKmh * 10).roundToInt().coerceIn(0, 3000),
             bearingX10 = (bearing * 10).roundToInt().coerceIn(0, 3599),
             distTurnM = (progress?.distTurn ?: 0.0).roundToInt().coerceAtLeast(0),
             remainM = remain.roundToInt().coerceAtLeast(0),
             etaMin = eta.coerceAtLeast(0),
-            maneuver = progress?.maneuver ?: 1,
+            maneuver = maneuver,
             latE7 = Geo.e7(here.lat),
             lngE7 = Geo.e7(here.lng),
-            zoom = ZOOM,
+            localHour = hour,
             name = progress?.name ?: ""
         )
         ble.write(packet, false)
+        if (SystemClock.elapsedRealtime() % 5000L < 300L) {
+            DevLog.d(
+                "Nav",
+                "nav包 mtu=${ble.mtu} spd=${"%.1f".format(speedKmh)} m=$maneuver remain=${remain.toInt()} name=${progress?.name ?: "-"}"
+            )
+        }
     }
 
     private fun maybeMap(here: LatLng) {
@@ -290,14 +309,32 @@ class NavService : Service() {
         val epochChanged = routeEpoch != mapEpoch
         if (!epochChanged && now < mapRetryAt) return
         val moved = if (mapAt == 0L) Double.MAX_VALUE else Geo.haversine(here.lng, here.lat, mapLng, mapLat)
-        val due = mapAt == 0L || epochChanged || moved > 500.0 || now - mapAt > 120000L
-        if (!due || (mapAt != 0L && now - mapAt < 4000L && !epochChanged)) return
+        /* 屏半宽约 180m@1x；提前换图避免箭头开到空白。模拟更快更勤 */
+        val rebuildM = if (simulating) 150.0 else 220.0
+        val due = mapAt == 0L || epochChanged || moved > rebuildM || now - mapAt > 90000L
+        if (!due || (mapAt != 0L && now - mapAt < 2500L && !epochChanged)) return
         val epoch = routeEpoch
         val ride = route
-        val center = here
+        /* 模拟时把中心略向前，下载期间车也能还在图内 */
+        val center = if (simulating && ride != null) {
+            ride.pose((simAlong + 200.0).coerceAtMost(ride.distanceM)).first
+        } else {
+            here
+        }
         mapJob = scope.launch {
             try {
-                post("正在下载周围地图…")
+                /* 仅首次无图时发路线占位，避免每次把底图冲成「只有粉线」 */
+                if (mapAt == 0L) {
+                    val quick = MapVec.buildRouteOnly(center, ride)
+                    if (quick.payload.isNotEmpty()) {
+                        sendMapPacket(center, quick, preferWifi = false)
+                        post("路线已发送，正在下载路网…")
+                    } else {
+                        post("正在下载周围地图…")
+                    }
+                } else {
+                    post("正在更新周围地图…")
+                }
                 val packet = MapVec.build(center, ride, Prefs.amapKey(this@NavService))
                 if (packet.payload.isEmpty()) {
                     mapRetryAt = SystemClock.elapsedRealtime() + 12000L
@@ -309,34 +346,103 @@ class NavService : Service() {
                     post("周边道路暂时没取到，先用上一幅路网")
                     return@launch
                 }
-                ble.write(
-                    Proto.roads(Geo.e7(center.lat), Geo.e7(center.lng), packet.payload.size, packet.ways, packet.points),
-                    true
-                )
-                val chunk = (ble.mtu - 3 - 5).coerceIn(20, 180)
-                var offset = 0
-                val bytes = packet.payload
-                while (offset < bytes.size) {
-                    val n = minOf(chunk, bytes.size - offset)
-                    ble.write(Proto.chunk(offset, bytes.size, bytes.copyOfRange(offset, offset + n)), true)
-                    offset += n
+                /* 大包优先 WiFi SoftAP，失败再 BLE；导航小包仍走 BLE */
+                val viaWifi = sendMapPacket(center, packet, preferWifi = true)
+                if (!viaWifi && !ble.ready.get()) {
+                    mapRetryAt = SystemClock.elapsedRealtime() + 8000L
+                    post("地图发送失败")
+                    return@launch
                 }
                 mapLat = center.lat
                 mapLng = center.lng
                 mapAt = SystemClock.elapsedRealtime()
                 mapRetryAt = 0L
                 mapEpoch = epoch
-                val sizeText = if (bytes.size >= 1024) "${bytes.size / 1024}KB" else "${bytes.size}字节"
+                val sizeText = if (packet.payload.size >= 1024) "${packet.payload.size / 1024}KB" else "${packet.payload.size}字节"
                 if (packet.basemap) {
                     post("地图已更新 $sizeText")
                 } else {
                     post("周边地图暂时没取到，先画出路线")
                 }
             } catch (e: Exception) {
+                DevLog.e("Map", "更新失败", e)
                 mapRetryAt = SystemClock.elapsedRealtime() + 8000L
                 post(e.message ?: "路网发送失败")
             }
         }
+    }
+
+    /** @return true 表示走了 WiFi；false 表示走了 BLE 或失败 */
+    private fun sendMapPacket(center: LatLng, packet: MapVec.Packet, preferWifi: Boolean): Boolean {
+        if (preferWifi && ble.ready.get()) {
+            if (!WifiMap.isPhoneWifiOn(this)) {
+                post("手机WiFi已关闭，改用蓝牙发图")
+                DevLog.w("Map", "手机WiFi关闭，跳过 SoftAP")
+            } else {
+                try {
+                    post("正在开码表热点发图…")
+                    DevLog.i("Map", "BLE开 SoftAP…")
+                    ble.write(Proto.wifiOn(), false)
+                    Thread.sleep(1800)
+                    if (WifiMap.send(this, center, packet.payload)) {
+                        DevLog.i("Map", "WiFi发图 ${packet.payload.size}B")
+                        try {
+                            if (ble.ready.get()) ble.write(Proto.wifiOff(), false)
+                        } catch (_: Exception) {
+                        }
+                        Thread.sleep(500)
+                        return true
+                    }
+                    val tip = WifiMap.lastError ?: "WiFi发图失败"
+                    post("$tip，改用蓝牙")
+                    DevLog.w("Map", "WiFi发图失败，回退 BLE: $tip")
+                } catch (e: Exception) {
+                    post("WiFi发图异常，改用蓝牙")
+                    DevLog.w("Map", "WiFi路径异常: ${e.message}")
+                } finally {
+                    try {
+                        if (ble.ready.get()) ble.write(Proto.wifiOff(), false)
+                    } catch (_: Exception) {
+                    }
+                    Thread.sleep(600)
+                }
+            }
+        }
+        if (!ble.ready.get()) {
+            post("蓝牙已断开，正在重连…")
+            DevLog.w("Map", "SoftAP后BLE断开，重连后再发图")
+            if (!ble.reconnect(15000L)) {
+                DevLog.e("Map", "BLE重连失败，无法发图 ${packet.payload.size}B")
+                post("蓝牙重连失败，地图发送失败")
+                return false
+            }
+            /* 重连后补发关热点，避免 SoftAP 继续占射频 */
+            try {
+                ble.write(Proto.wifiOff(), false)
+                Thread.sleep(500)
+            } catch (_: Exception) {
+            }
+        }
+        if (!ble.ready.get()) {
+            DevLog.e("Map", "BLE未就绪，无法发图 ${packet.payload.size}B")
+            post("蓝牙未就绪，地图发送失败")
+            return false
+        }
+        DevLog.i("Map", "BLE发图 ${packet.payload.size}B ways=${packet.ways} mtu=${ble.mtu}")
+        ble.write(
+            Proto.roads(Geo.e7(center.lat), Geo.e7(center.lng), packet.payload.size, packet.ways, packet.points),
+            true
+        )
+        val chunk = (ble.mtu - 3 - 5).coerceIn(20, 236)
+        var offset = 0
+        val bytes = packet.payload
+        while (offset < bytes.size) {
+            val n = minOf(chunk, bytes.size - offset)
+            ble.write(Proto.chunk(offset, bytes.size, bytes.copyOfRange(offset, offset + n)), true)
+            offset += n
+        }
+        DevLog.i("Map", "BLE发图完成")
+        return false
     }
 
     private var bleLine = "蓝牙未连接"
@@ -396,7 +502,7 @@ class NavService : Service() {
         var routeListener: ((RideRoute) -> Unit)? = null
         var simListener: ((LatLng, Double) -> Unit)? = null
         @Volatile var simulating = false
-        @Volatile var simRate = 8.0
+        @Volatile var simRate = 4.0
         const val ZOOM = 16
         @Volatile var statusText = "未启动"
         var listener: ((String) -> Unit)? = null

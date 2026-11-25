@@ -19,6 +19,8 @@ typedef struct {
     uint32_t remain_m;
     uint16_t eta_min;
     uint8_t maneuver;
+    uint8_t local_hour; /* 0..23，来自手机本地时间 */
+    bool hour_valid;
     double lat;
     double lng;
     char name[32];
@@ -38,6 +40,7 @@ typedef struct {
 typedef struct {
     int16_t e;
     int16_t n;
+    uint8_t kind; /* CLS_LABEL 或 CLS_ICON_* */
     char name[VEC_LABEL_CHARS];
 } vec_label_t;
 
@@ -58,6 +61,9 @@ void nav_on_link(bool connected);
 void nav_on_packet(const uint8_t *data, uint16_t len);
 void nav_copy_view(nav_view_t *out);
 bool nav_copy_geom(vec_geom_t *out);
+uint32_t nav_geom_epoch(void);
+/* WiFi/HTTP 整包安装矢量图 */
+bool nav_install_vector(const uint8_t *data, uint32_t len, double lat, double lng);
 
 #ifdef __cplusplus
 }

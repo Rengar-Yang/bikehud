@@ -7,6 +7,7 @@ object Prefs {
     private const val AMAP_KEY = "amap_key"
     private const val MAP_KEY = "map_key"
     private const val PRIVACY = "privacy_ok"
+    private const val DEV_MODE = "dev_mode"
 
     fun amapKey(context: Context): String = read(context, AMAP_KEY)
 
@@ -22,6 +23,16 @@ object Prefs {
 
     fun setPrivacyOk(context: Context, ok: Boolean) {
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putBoolean(PRIVACY, ok).apply()
+    }
+
+    fun devMode(context: Context): Boolean {
+        return context.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(DEV_MODE, false)
+    }
+
+    fun setDevMode(context: Context, on: Boolean) {
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putBoolean(DEV_MODE, on).apply()
+        DevLog.enabled = on
+        DevLog.i("Prefs", if (on) "开发者模式已开启" else "开发者模式已关闭")
     }
 
     private fun read(context: Context, name: String): String {

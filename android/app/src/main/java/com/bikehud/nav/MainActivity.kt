@@ -16,6 +16,7 @@ import android.os.Bundle
 import android.os.Looper
 import android.view.View
 import android.view.inputmethod.InputMethodManager
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -95,6 +96,13 @@ class MainActivity : AppCompatActivity() {
         card = findViewById(R.id.card)
         status.text = NavService.statusText
         findViewById<View>(R.id.settings).setOnClickListener { showKeys() }
+        findViewById<View>(R.id.settings).setOnLongClickListener {
+            Prefs.setDevMode(this, true)
+            startActivity(Intent(this, DevLogActivity::class.java))
+            true
+        }
+        DevLog.enabled = Prefs.devMode(this)
+        if (DevLog.enabled) DevLog.i("UI", "MainActivity 启动，开发者模式开")
         findViewById<View>(R.id.connect).setOnClickListener { connectBoard() }
         findViewById<View>(R.id.start).setOnClickListener { startNav() }
         findViewById<View>(R.id.simulate).setOnClickListener { startSim() }
@@ -475,15 +483,23 @@ class MainActivity : AppCompatActivity() {
         val view = layoutInflater.inflate(R.layout.dialog_keys, null)
         val mapInput = view.findViewById<EditText>(R.id.mapKeyInput)
         val webInput = view.findViewById<EditText>(R.id.webKeyInput)
+        val devMode = view.findViewById<CheckBox>(R.id.devMode)
         mapInput.setText(Prefs.mapKey(this))
         webInput.setText(Prefs.amapKey(this))
+        devMode.isChecked = Prefs.devMode(this)
+        view.findViewById<TextView>(R.id.openLogs).setOnClickListener {
+            Prefs.setDevMode(this, true)
+            devMode.isChecked = true
+            startActivity(Intent(this, DevLogActivity::class.java))
+        }
         AlertDialog.Builder(this)
-            .setTitle("高德 Key")
+            .setTitle("设置")
             .setView(view)
             .setPositiveButton("保存") { _, _ ->
                 val mapChanged = mapInput.text.toString().trim() != Prefs.mapKey(this)
                 Prefs.setMapKey(this, mapInput.text.toString())
                 Prefs.setAmapKey(this, webInput.text.toString())
+                Prefs.setDevMode(this, devMode.isChecked)
                 if (mapChanged) recreate()
             }
             .setNegativeButton("取消", null)
@@ -524,7 +540,10 @@ class MainActivity : AppCompatActivity() {
             list += Manifest.permission.BLUETOOTH_SCAN
             list += Manifest.permission.BLUETOOTH_CONNECT
         }
-        if (Build.VERSION.SDK_INT >= 33) list += Manifest.permission.POST_NOTIFICATIONS
+        if (Build.VERSION.SDK_INT >= 33) {
+            list += Manifest.permission.POST_NOTIFICATIONS
+            list += Manifest.permission.NEARBY_WIFI_DEVICES
+        }
         return list
     }
 

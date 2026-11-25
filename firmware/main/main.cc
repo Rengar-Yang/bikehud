@@ -18,8 +18,10 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "hud_gfx.h"
 #include "nav_model.h"
 #include "nvs_flash.h"
+#include "wifi_map.h"
 
 extern "C" {
 extern const lv_font_t font_puhui_20_4;
@@ -30,12 +32,37 @@ static const char *TAG = "hud";
 static lv_obj_t *view;
 static lv_obj_t *map_img;
 static lv_obj_t *hint;
-static lv_obj_t *battery_label;
+static lv_obj_t *battery_box;
+static lv_obj_t *battery_body;
+static lv_obj_t *battery_fill;
+static lv_obj_t *battery_cap;
+static lv_obj_t *battery_bolt;
 static lv_obj_t *speed_label;
 static lv_obj_t *unit_label;
 static lv_obj_t *zoom_label;
-static lv_obj_t *turn_label;
-static lv_obj_t *dist_label;
+static lv_obj_t *turn_left;
+static lv_obj_t *turn_right;
+static lv_obj_t *turn_down;
+static lv_obj_t *arrow_img_left;
+static lv_obj_t *arrow_img_right;
+static lv_obj_t *arrow_img_down;
+static lv_obj_t *dist_left;
+static lv_obj_t *dist_right;
+static lv_obj_t *dist_down;
+static lv_obj_t *bolt_img;
+#define ARROW_W 36
+#define ARROW_H 30
+#define BOLT_W 10
+#define BOLT_H 12
+static uint16_t arrow_px_l[ARROW_W * ARROW_H];
+static uint16_t arrow_px_r[ARROW_W * ARROW_H];
+static uint16_t arrow_px_u[ARROW_W * ARROW_H];
+static uint16_t bolt_px[BOLT_W * BOLT_H];
+static lv_image_dsc_t arrow_dsc_l;
+static lv_image_dsc_t arrow_dsc_r;
+static lv_image_dsc_t arrow_dsc_u;
+static lv_image_dsc_t bolt_dsc;
+static bool night_theme = true;
 static lv_obj_t *info_label;
 static lv_obj_t *settings;
 static lv_obj_t *settings_label;
@@ -60,6 +87,8 @@ static bool charge_candidate = false;
 static int charge_count = 0;
 static adc_oneshot_unit_handle_t adc;
 static uint8_t *view_px = NULL;
+
+static uint16_t rgb565(int r, int g, int b);
 
 static void battery_read(void)
 {
@@ -198,30 +227,6 @@ static void init_inputs(void)
     battery_read();
 }
 
-static const char *maneuver_name(uint8_t m)
-{
-    switch (m) {
-    case 1:
-        return "直行";
-    case 2:
-        return "左转";
-    case 3:
-        return "右转";
-    case 4:
-        return "偏左";
-    case 5:
-        return "偏右";
-    case 6:
-        return "掉头";
-    case 7:
-        return "到达";
-    case 8:
-        return "出发";
-    default:
-        return "继续";
-    }
-}
-
 static void fmt_m(char *out, size_t n, uint32_t meters)
 {
     if (meters >= 10000) {
@@ -339,10 +344,125 @@ static lv_obj_t *make_chip(lv_obj_t *parent, int x, int y, int w, int h)
     return chip;
 }
 
+static void bind_rgb_image(lv_image_dsc_t *dsc, const uint16_t *px, int w, int h)
+{
+    memset(dsc, 0, sizeof(*dsc));
+    dsc->header.magic = LV_IMAGE_HEADER_MAGIC;
+    dsc->header.cf = LV_COLOR_FORMAT_RGB565;
+    dsc->header.flags = LV_IMAGE_FLAGS_MODIFIABLE;
+    dsc->header.w = w;
+    dsc->header.h = h;
+    dsc->header.stride = w * 2;
+    dsc->data_size = (uint32_t)w * h * 2;
+    dsc->data = (const uint8_t *)px;
+}
+
+static lv_obj_t *make_turn_panel(lv_obj_t *parent, int x, int y, int w, int h, lv_obj_t **img_out, lv_obj_t **dist_out,
+                                 lv_image_dsc_t *dsc)
+{
+    /* 箭头位图底色与框同色不透明，避免半透明框里嵌深色块 */
+    lv_obj_t *panel = make_chip(parent, x, y, w, h);
+    lv_obj_set_style_radius(panel, 12, 0);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(0x0A0C10), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_t *img = lv_image_create(panel);
+    lv_image_set_src(img, dsc);
+    lv_obj_align(img, LV_ALIGN_TOP_MID, 0, 4);
+    lv_obj_t *dist = make_label(panel);
+    lv_obj_set_width(dist, w - 6);
+    lv_obj_set_style_text_align(dist, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(dist, "");
+    lv_obj_align(dist, LV_ALIGN_BOTTOM_MID, 0, -6);
+    lv_obj_add_flag(panel, LV_OBJ_FLAG_HIDDEN);
+    *img_out = img;
+    *dist_out = dist;
+    return panel;
+}
+
+static void build_battery(lv_obj_t *parent)
+{
+    /* 参考图：电池在顶部中央、速度上方 */
+    battery_box = lv_obj_create(parent);
+    lv_obj_set_pos(battery_box, 103, 2);
+    lv_obj_set_size(battery_box, 34, 16);
+    lv_obj_set_style_pad_all(battery_box, 0, 0);
+    lv_obj_set_style_bg_opa(battery_box, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(battery_box, 0, 0);
+    lv_obj_clear_flag(battery_box, LV_OBJ_FLAG_SCROLLABLE);
+
+    battery_body = lv_obj_create(battery_box);
+    lv_obj_set_pos(battery_body, 0, 1);
+    lv_obj_set_size(battery_body, 28, 14);
+    lv_obj_set_style_pad_all(battery_body, 0, 0);
+    lv_obj_set_style_radius(battery_body, 3, 0);
+    lv_obj_set_style_border_width(battery_body, 2, 0);
+    lv_obj_set_style_border_color(battery_body, lv_color_hex(0x2ECC71), 0);
+    lv_obj_set_style_bg_opa(battery_body, LV_OPA_TRANSP, 0);
+    lv_obj_clear_flag(battery_body, LV_OBJ_FLAG_SCROLLABLE);
+
+    battery_fill = lv_obj_create(battery_body);
+    lv_obj_set_pos(battery_fill, 2, 2);
+    lv_obj_set_size(battery_fill, 20, 6);
+    lv_obj_set_style_pad_all(battery_fill, 0, 0);
+    lv_obj_set_style_radius(battery_fill, 1, 0);
+    lv_obj_set_style_border_width(battery_fill, 0, 0);
+    lv_obj_set_style_bg_color(battery_fill, lv_color_hex(0x3DDC84), 0);
+    lv_obj_clear_flag(battery_fill, LV_OBJ_FLAG_SCROLLABLE);
+
+    battery_cap = lv_obj_create(battery_box);
+    lv_obj_set_pos(battery_cap, 28, 4);
+    lv_obj_set_size(battery_cap, 3, 8);
+    lv_obj_set_style_pad_all(battery_cap, 0, 0);
+    lv_obj_set_style_radius(battery_cap, 1, 0);
+    lv_obj_set_style_border_width(battery_cap, 0, 0);
+    lv_obj_set_style_bg_color(battery_cap, lv_color_hex(0x2ECC71), 0);
+    lv_obj_clear_flag(battery_cap, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* 闪电挂在电量条上，背景随电量色更新，避免盖住电池外框 */
+    bolt_img = lv_image_create(battery_body);
+    lv_obj_align(bolt_img, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_add_flag(bolt_img, LV_OBJ_FLAG_HIDDEN);
+    battery_bolt = bolt_img;
+}
+
+static void update_battery_icon(void)
+{
+    int pct = battery_pct < 0 ? 0 : (battery_pct > 100 ? 100 : battery_pct);
+    int inner_w = 22;
+    int fill_w = (inner_w * pct + 50) / 100;
+    if (pct > 0 && fill_w < 2) {
+        fill_w = 2;
+    }
+    if (fill_w > inner_w) {
+        fill_w = inner_w;
+    }
+    lv_obj_set_width(battery_fill, fill_w);
+    int fr = 61, fg = 220, fb = 132;
+    if (pct <= 20) {
+        fr = 255;
+        fg = 59;
+        fb = 48;
+    } else if (pct <= 50) {
+        fr = 255;
+        fg = 204;
+        fb = 0;
+    }
+    lv_obj_set_style_bg_color(battery_fill, lv_color_hex((fr << 16) | (fg << 8) | fb), 0);
+    if (charging) {
+        hud_draw_bolt(bolt_px, BOLT_W, BOLT_H, rgb565(255, 255, 255), rgb565(fr, fg, fb));
+        bind_rgb_image(&bolt_dsc, bolt_px, BOLT_W, BOLT_H);
+        lv_image_cache_drop(&bolt_dsc);
+        lv_image_set_src(bolt_img, &bolt_dsc);
+        lv_obj_clear_flag(bolt_img, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(bolt_img, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 static void build_ui(void)
 {
     lv_obj_t *scr = lv_screen_active();
-    lv_obj_set_style_bg_color(scr, lv_color_hex(0x071018), 0);
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x0B0E14), 0);
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
     view = lv_obj_create(scr);
@@ -351,7 +471,7 @@ static void build_ui(void)
     lv_obj_set_style_pad_all(view, 0, 0);
     lv_obj_set_style_radius(view, 0, 0);
     lv_obj_set_style_border_width(view, 0, 0);
-    lv_obj_set_style_bg_color(view, lv_color_hex(0x12304A), 0);
+    lv_obj_set_style_bg_color(view, lv_color_hex(0x1A1F28), 0);
     lv_obj_set_style_bg_opa(view, LV_OPA_COVER, 0);
     lv_obj_clear_flag(view, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -359,8 +479,8 @@ static void build_ui(void)
     lv_obj_add_flag(map_img, LV_OBJ_FLAG_HIDDEN);
 
     hint = make_label(view);
-    lv_label_set_text(hint, "等待地图");
-    lv_obj_set_style_text_color(hint, lv_color_hex(0x243040), 0);
+    lv_label_set_text(hint, "...");
+    lv_obj_set_style_text_color(hint, lv_color_hex(0x9AA3B2), 0);
     lv_obj_center(hint);
     for (int i = 0; i < POI_N; i++) {
         poi_lab[i] = make_label(view);
@@ -375,45 +495,54 @@ static void build_ui(void)
         lv_obj_add_flag(poi_lab[i], LV_OBJ_FLAG_HIDDEN);
     }
 
-    lv_obj_t *battery = make_chip(scr, 4, 6, 64, 28);
-    battery_label = make_label(battery);
-    lv_obj_center(battery_label);
-    lv_label_set_text(battery_label, "--");
+    build_battery(scr);
 
-    lv_obj_t *speed = make_chip(scr, 72, 4, 96, 46);
-    speed_label = make_label(speed);
-    lv_obj_align(speed_label, LV_ALIGN_CENTER, 0, -1);
-    lv_obj_set_style_transform_pivot_x(speed_label, lv_pct(50), 0);
-    lv_obj_set_style_transform_pivot_y(speed_label, lv_pct(50), 0);
+    /* 速度在电池下方；底色略透以免挡太多地图 */
+    lv_obj_t *speed_chip = make_chip(scr, 78, 18, 84, 40);
+    lv_obj_set_style_bg_opa(speed_chip, 150, 0);
+    speed_label = make_label(speed_chip);
+    lv_obj_set_style_text_color(speed_label, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_align(speed_label, LV_ALIGN_TOP_MID, 0, 1);
     lv_label_set_text(speed_label, "0");
 
-    unit_label = make_label(scr);
+    unit_label = make_label(speed_chip);
     lv_obj_set_style_text_color(unit_label, lv_color_hex(0xD7DDE6), 0);
-    lv_obj_align(unit_label, LV_ALIGN_TOP_MID, 0, 52);
+    lv_obj_align(unit_label, LV_ALIGN_BOTTOM_MID, 0, -1);
     lv_label_set_text(unit_label, "km/h");
 
-    lv_obj_t *zoom = make_chip(scr, 172, 6, 64, 28);
-    zoom_label = make_label(zoom);
-    lv_obj_center(zoom_label);
+    zoom_label = make_label(scr);
+    lv_obj_set_style_text_color(zoom_label, lv_color_hex(0xA8B0BD), 0);
+    lv_obj_align(zoom_label, LV_ALIGN_TOP_RIGHT, -8, 8);
     lv_label_set_text(zoom_label, "1.0×");
 
-    lv_obj_t *turn = make_chip(scr, 142, 96, 92, 72);
-    turn_label = make_label(turn);
-    lv_obj_set_pos(turn_label, 8, 6);
-    lv_obj_set_width(turn_label, 76);
-    lv_label_set_long_mode(turn_label, LV_LABEL_LONG_CLIP);
-    lv_label_set_text(turn_label, "未连接");
-    dist_label = make_label(turn);
-    lv_obj_set_pos(dist_label, 8, 36);
-    lv_obj_set_width(dist_label, 76);
-    lv_label_set_text(dist_label, "");
+    uint16_t arrow_bg = rgb565(10, 12, 16); /* 与转向框 0x0A0C10 一致 */
+    uint16_t arrow_fg = rgb565(255, 255, 255);
+    hud_draw_turn_arrow(arrow_px_l, ARROW_W, ARROW_H, 0, arrow_fg, arrow_bg);
+    hud_draw_turn_arrow(arrow_px_r, ARROW_W, ARROW_H, 1, arrow_fg, arrow_bg);
+    hud_draw_turn_arrow(arrow_px_u, ARROW_W, ARROW_H, 2, arrow_fg, arrow_bg);
+    bind_rgb_image(&arrow_dsc_l, arrow_px_l, ARROW_W, ARROW_H);
+    bind_rgb_image(&arrow_dsc_r, arrow_px_r, ARROW_W, ARROW_H);
+    bind_rgb_image(&arrow_dsc_u, arrow_px_u, ARROW_W, ARROW_H);
 
-    lv_obj_t *bottom = make_chip(scr, 4, 198, 232, 36);
-    info_label = make_label(bottom);
-    lv_obj_set_width(info_label, 216);
-    lv_obj_align(info_label, LV_ALIGN_LEFT_MID, 8, 0);
+    /* 加大转向框，三位数距离（如 900m）不再顶进箭头 */
+    turn_left = make_turn_panel(scr, 2, 68, 72, 92, &arrow_img_left, &dist_left, &arrow_dsc_l);
+    turn_right = make_turn_panel(scr, 166, 68, 72, 92, &arrow_img_right, &dist_right, &arrow_dsc_r);
+    turn_down = make_turn_panel(scr, 78, 140, 84, 72, &arrow_img_down, &dist_down, &arrow_dsc_u);
+
+    info_label = make_label(scr);
+    lv_obj_set_width(info_label, 220);
+    lv_obj_set_style_text_align(info_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(info_label, lv_color_hex(0xE8EDF5), 0);
+    lv_obj_set_style_bg_color(info_label, lv_color_hex(0x0A0C10), 0);
+    lv_obj_set_style_bg_opa(info_label, 180, 0);
+    lv_obj_set_style_pad_left(info_label, 4, 0);
+    lv_obj_set_style_pad_right(info_label, 4, 0);
+    lv_obj_set_style_pad_top(info_label, 2, 0);
+    lv_obj_set_style_pad_bottom(info_label, 2, 0);
+    lv_obj_set_style_radius(info_label, 6, 0);
     lv_label_set_long_mode(info_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_label_set_text(info_label, "等待手机");
+    lv_obj_align(info_label, LV_ALIGN_BOTTOM_MID, 0, -4);
+    lv_label_set_text(info_label, "等待导航");
 
     settings = make_chip(scr, 18, 58, 204, 136);
     lv_obj_set_style_bg_opa(settings, 230, 0);
@@ -823,6 +952,9 @@ static void place_names(float be, float bn, float c, float s, float mpp)
         return;
     }
     for (int i = 0; i < geom->nlabel && poi_n < POI_N; i++) {
+        if (geom->labels[i].kind != CLS_LABEL || geom->labels[i].name[0] == 0) {
+            continue;
+        }
         vec_pt_t p;
         p.e = geom->labels[i].e;
         p.n = geom->labels[i].n;
@@ -846,7 +978,7 @@ static void place_names(float be, float bn, float c, float s, float mpp)
                 break;
             }
         }
-        if (crowded || geom->labels[i].name[0] == 0) {
+        if (crowded) {
             continue;
         }
         poi_x[poi_n] = x;
@@ -856,82 +988,169 @@ static void place_names(float be, float bn, float c, float s, float mpp)
     }
 }
 
-static void render_map(const nav_view_t *nav)
+static void draw_icons(float be, float bn, float c, float s, float mpp, int icon_scale)
 {
-    if (view_px == NULL) {
+    if (geom == NULL || view_px == NULL) {
         return;
     }
-    const uint16_t ground = rgb565(198, 214, 150);
+    uint16_t *fb = (uint16_t *)view_px;
+    for (int i = 0; i < geom->nlabel; i++) {
+        uint8_t kind = geom->labels[i].kind;
+        if (kind != CLS_ICON_LIGHT && kind != CLS_ICON_SUBWAY && kind != CLS_ICON_SHOP) {
+            continue;
+        }
+        vec_pt_t p;
+        p.e = geom->labels[i].e;
+        p.n = geom->labels[i].n;
+        int x;
+        int y;
+        project_point(&p, be, bn, c, s, mpp, &x, &y);
+        if (x < 10 || x > VIEW_W - 10 || y < 10 || y > VIEW_H - 10) {
+            continue;
+        }
+        hud_draw_poi(fb, x, y, kind, night_theme, icon_scale);
+    }
+}
+
+static uint32_t drawn_epoch;
+static int drawn_scale = -1;
+static float drawn_bearing = -999.0f;
+static float drawn_be = 1e9f;
+static float drawn_bn = 1e9f;
+static bool drawn_night = false;
+static bool map_dirty = true;
+
+static bool render_map(const nav_view_t *nav)
+{
+    if (view_px == NULL) {
+        return false;
+    }
+    if (nav->hour_valid) {
+        night_theme = !(nav->local_hour >= 6 && nav->local_hour < 19);
+    }
+
+    uint32_t epoch = nav_geom_epoch();
+    if (epoch != drawn_epoch) {
+        have_map = geom != NULL && nav_copy_geom(geom);
+        drawn_epoch = epoch;
+        map_dirty = true;
+    } else if (!have_map && geom != NULL) {
+        have_map = nav_copy_geom(geom);
+        if (have_map) {
+            map_dirty = true;
+        }
+    }
+
+    float bearing = nav->has_nav ? nav->bearing_deg : 0.0f;
+    float be = 0.0f;
+    float bn = 0.0f;
+    if (have_map && nav->has_nav) {
+        double coslat = cos(geom->lat * M_PI / 180.0);
+        be = (float)((nav->lng - geom->lng) * 111320.0 * coslat);
+        bn = (float)((nav->lat - geom->lat) * 110540.0);
+    }
+    float db = bearing - drawn_bearing;
+    if (db < 0) {
+        db = -db;
+    }
+    if (db > 180.0f) {
+        db = 360.0f - db;
+    }
+    float de = be - drawn_be;
+    float dn = bn - drawn_bn;
+    bool moved = (de * de + dn * dn) > 0.25f || db > 0.8f;
+    if (!map_dirty && !moved && drawn_scale == map_scale && drawn_night == night_theme) {
+        return false;
+    }
+
+    uint16_t ground = night_theme ? rgb565(42, 48, 58) : rgb565(210, 214, 218);
+    uint16_t block = night_theme ? rgb565(70, 74, 82) : rgb565(230, 230, 228);
+    uint16_t park = night_theme ? rgb565(56, 120, 70) : rgb565(150, 190, 120);
+    uint16_t water = night_theme ? rgb565(50, 120, 160) : rgb565(140, 190, 210);
+    uint16_t building = night_theme ? rgb565(88, 90, 96) : rgb565(200, 198, 192);
+    uint16_t stream = night_theme ? rgb565(70, 150, 190) : rgb565(120, 170, 200);
+    uint16_t minor = night_theme ? rgb565(120, 126, 136) : rgb565(160, 190, 210);
+    uint16_t street = night_theme ? rgb565(170, 176, 186) : rgb565(40, 42, 48);
+    uint16_t major = night_theme ? rgb565(140, 190, 220) : rgb565(20, 22, 28);
+    uint16_t route_edge = rgb565(255, 255, 255);
+    uint16_t route = night_theme ? rgb565(255, 90, 160) : rgb565(230, 50, 140);
+
     fill_view(ground);
     poi_n = 0;
-    have_map = geom != NULL && nav_copy_geom(geom);
     if (have_map && geom->nroad + geom->nlabel > 0) {
-        float bearing = nav->has_nav ? nav->bearing_deg * (float)M_PI / 180.0f : 0.0f;
-        float c = cosf(bearing);
-        float s = sinf(bearing);
+        float rad = bearing * (float)M_PI / 180.0f;
+        float c = cosf(rad);
+        float s = sinf(rad);
         float mpp = 1.55f * 256.0f / (float)map_scale;
         if (mpp < 0.45f) {
             mpp = 0.45f;
         }
-        float be = 0.0f;
-        float bn = 0.0f;
-        if (nav->has_nav) {
-            double coslat = cos(geom->lat * M_PI / 180.0);
-            be = (float)((nav->lng - geom->lng) * 111320.0 * coslat);
-            bn = (float)((nav->lat - geom->lat) * 110540.0);
+        int icon_scale = 1;
+        if (map_scale >= 480) {
+            icon_scale = 3;
+        } else if (map_scale >= 320) {
+            icon_scale = 2;
         }
-        draw_area(13, rgb565(232, 216, 178), be, bn, c, s, mpp, false);
-        draw_area(11, rgb565(96, 178, 88), be, bn, c, s, mpp, true);
-        draw_area(12, rgb565(66, 186, 224), be, bn, c, s, mpp, false);
-        draw_area(10, rgb565(246, 236, 208), be, bn, c, s, mpp, false);
-        draw_class(15, 2, rgb565(66, 186, 224), be, bn, c, s, mpp);
-        draw_class(0, 1, rgb565(168, 168, 160), be, bn, c, s, mpp);
-        draw_class(1, 3, rgb565(236, 236, 230), be, bn, c, s, mpp);
-        draw_class(1, 1, rgb565(120, 120, 116), be, bn, c, s, mpp);
-        draw_class(2, 4, rgb565(246, 246, 242), be, bn, c, s, mpp);
-        draw_class(2, 2, rgb565(90, 90, 88), be, bn, c, s, mpp);
-        draw_class(3, 4, rgb565(255, 255, 255), be, bn, c, s, mpp);
-        draw_class(3, 2, rgb565(255, 45, 132), be, bn, c, s, mpp);
-        place_names(be, bn, c, s, mpp);
+        draw_area(13, block, be, bn, c, s, mpp, false);
+        draw_area(11, park, be, bn, c, s, mpp, true);
+        draw_area(12, water, be, bn, c, s, mpp, false);
+        draw_area(10, building, be, bn, c, s, mpp, false);
+        draw_class(15, 2, stream, be, bn, c, s, mpp);
+        draw_class(0, 1, minor, be, bn, c, s, mpp);
+        draw_class(1, night_theme ? 2 : 3, street, be, bn, c, s, mpp);
+        draw_class(2, night_theme ? 3 : 4, major, be, bn, c, s, mpp);
+        draw_class(3, 4, route_edge, be, bn, c, s, mpp);
+        draw_class(3, 2, route, be, bn, c, s, mpp);
+        draw_icons(be, bn, c, s, mpp, icon_scale);
+        poi_n = 0;
     }
     draw_arrow();
+    drawn_scale = map_scale;
+    drawn_bearing = bearing;
+    drawn_be = be;
+    drawn_bn = bn;
+    drawn_night = night_theme;
+    map_dirty = false;
+    return true;
 }
+
+static bool map_img_bound;
+static int last_left_dir = -1;
 
 static void refresh_ui(void)
 {
     nav_view_t nav;
     nav_copy_view(&nav);
-    render_map(&nav);
+    /* 持锁重绘，避免 LVGL 刷新读到半幅地图导致闪屏 */
     if (!lvgl_port_lock(80)) {
         return;
     }
-    if (view_px != NULL) {
-        bind_view();
+    bool map_changed = render_map(&nav);
+    if (map_changed && view_px != NULL) {
+        if (!map_img_bound) {
+            bind_view();
+            map_img_bound = true;
+        } else {
+            lv_image_cache_drop(&map_dsc);
+        }
         lv_obj_clear_flag(map_img, LV_OBJ_FLAG_HIDDEN);
         lv_obj_invalidate(map_img);
     }
     for (int i = 0; i < POI_N; i++) {
-        if (i < poi_n && have_map) {
-            const char *cur = lv_label_get_text(poi_lab[i]);
-            if (cur == NULL || strcmp(cur, poi_text[i]) != 0) {
-                lv_label_set_text(poi_lab[i], poi_text[i]);
-            }
-            lv_obj_set_pos(poi_lab[i], poi_x[i] - 28, poi_y[i] - 26);
-            lv_obj_clear_flag(poi_lab[i], LV_OBJ_FLAG_HIDDEN);
-        } else if (poi_lab[i] != NULL) {
+        if (poi_lab[i] != NULL) {
             lv_obj_add_flag(poi_lab[i], LV_OBJ_FLAG_HIDDEN);
         }
     }
     if (have_map) {
         lv_obj_add_flag(hint, LV_OBJ_FLAG_HIDDEN);
     } else if (!nav.connected) {
-        lv_label_set_text(hint, "等待手机");
+        lv_label_set_text(hint, "等待蓝牙");
         lv_obj_clear_flag(hint, LV_OBJ_FLAG_HIDDEN);
     } else if (!nav.fresh) {
         lv_label_set_text(hint, "等待定位");
         lv_obj_clear_flag(hint, LV_OBJ_FLAG_HIDDEN);
     } else {
-        lv_label_set_text(hint, "正在下载地图");
+        lv_label_set_text(hint, "等待地图");
         lv_obj_clear_flag(hint, LV_OBJ_FLAG_HIDDEN);
     }
 
@@ -940,48 +1159,77 @@ static void refresh_ui(void)
     char info[96];
     char zoom[16];
     char bat[16];
+    update_battery_icon();
     if (battery_pct < 0) {
         snprintf(bat, sizeof(bat), "--");
-    } else if (charging) {
-        snprintf(bat, sizeof(bat), "充%d", battery_pct);
     } else {
         snprintf(bat, sizeof(bat), "%d%%", battery_pct);
     }
-    lv_label_set_text(battery_label, bat);
-    snprintf(zoom, sizeof(zoom), "%.1f×", map_scale / 256.0);
+    snprintf(zoom, sizeof(zoom), "%.1fx", map_scale / 256.0);
     lv_label_set_text(zoom_label, zoom);
 
+    int left_dir = (nav.fresh && nav.maneuver == 6) ? 3 : 0;
+    if (left_dir != last_left_dir) {
+        uint16_t arrow_bg = rgb565(10, 12, 16);
+        uint16_t arrow_fg = rgb565(255, 255, 255);
+        hud_draw_turn_arrow(arrow_px_l, ARROW_W, ARROW_H, left_dir, arrow_fg, arrow_bg);
+        lv_image_cache_drop(&arrow_dsc_l);
+        lv_image_set_src(arrow_img_left, &arrow_dsc_l);
+        last_left_dir = left_dir;
+    }
+
+    lv_obj_add_flag(turn_left, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(turn_right, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(turn_down, LV_OBJ_FLAG_HIDDEN);
+
     if (!nav.connected) {
-        lv_label_set_text(turn_label, "未连接");
-        lv_label_set_text(dist_label, "");
-        lv_label_set_text(info_label, "等待手机");
+        lv_label_set_text(info_label, "蓝牙未连接");
+    } else if (!nav.has_nav) {
+        lv_label_set_text(info_label, "已连接，等待导航数据");
     } else if (!nav.fresh) {
-        lv_label_set_text(turn_label, "等待");
-        lv_label_set_text(dist_label, "定位");
-        lv_label_set_text(info_label, "等待定位");
+        lv_label_set_text(info_label, "导航数据超时");
     } else {
-        lv_label_set_text(turn_label, maneuver_name(nav.maneuver));
         fmt_m(dist, sizeof(dist), nav.dist_turn_m);
-        lv_label_set_text(dist_label, dist);
-        fmt_m(remain, sizeof(remain), nav.remain_m);
-        if (nav.eta_min > 0 && nav.name[0] != 0) {
-            snprintf(info, sizeof(info), "剩%s  %u分  %s", remain, nav.eta_min, nav.name);
-        } else if (nav.eta_min > 0) {
-            snprintf(info, sizeof(info), "剩%s  %u分", remain, nav.eta_min);
-        } else if (nav.name[0] != 0) {
-            snprintf(info, sizeof(info), "剩%s  %s", remain, nav.name);
+        uint8_t m = nav.maneuver;
+        if (m == 2 || m == 4 || m == 6) {
+            lv_obj_clear_flag(turn_left, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(dist_left, dist);
+        } else if (m == 3 || m == 5) {
+            lv_obj_clear_flag(turn_right, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(dist_right, dist);
         } else {
-            snprintf(info, sizeof(info), "剩%s", remain);
+            lv_obj_clear_flag(turn_down, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(dist_down, dist);
+        }
+        fmt_m(remain, sizeof(remain), nav.remain_m);
+        if (nav.name[0] != 0) {
+            if (nav.eta_min > 0) {
+                snprintf(info, sizeof(info), "%s  %s  %u分", nav.name, remain, nav.eta_min);
+            } else {
+                snprintf(info, sizeof(info), "%s  %s", nav.name, remain);
+            }
+        } else if (nav.eta_min > 0) {
+            snprintf(info, sizeof(info), "剩余 %s  %u分", remain, nav.eta_min);
+        } else {
+            snprintf(info, sizeof(info), "剩余 %s", remain);
         }
         lv_label_set_text(info_label, info);
+        lv_obj_align(info_label, LV_ALIGN_BOTTOM_MID, 0, -4);
     }
 
     char speed[16];
     char panel[160];
     snprintf(speed, sizeof(speed), "%.0f", nav.fresh ? nav.speed_kmh : 0.0f);
     lv_label_set_text(speed_label, speed);
+
+    lv_obj_set_style_text_color(speed_label, lv_color_hex(night_theme ? 0xFFFFFF : 0x1A66FF), 0);
+    lv_obj_set_style_text_color(unit_label, lv_color_hex(night_theme ? 0xD7DDE6 : 0x3A5068), 0);
+    lv_obj_set_style_text_color(info_label, lv_color_hex(night_theme ? 0xE8EDF5 : 0xF4F6F8), 0);
+    lv_obj_set_style_bg_color(view, lv_color_hex(night_theme ? 0x1A1F28 : 0xD2D6DA), 0);
+
     if (settings_on) {
-        snprintf(panel, sizeof(panel), "设置\n电量 %s\n缩放 %.1f×  亮度 %d%%\n按住上键放大\n按住下键缩小", bat, map_scale / 256.0, brightness);
+        snprintf(panel, sizeof(panel), "设置\n电量 %s\n缩放 %.1fx  亮度 %d%%\n上键放大\n下键缩小", bat, map_scale / 256.0,
+                 brightness);
         lv_label_set_text(settings_label, panel);
         lv_obj_clear_flag(settings, LV_OBJ_FLAG_HIDDEN);
     } else {
@@ -995,7 +1243,7 @@ static void ui_task(void *arg)
     (void)arg;
     while (true) {
         refresh_ui();
-        vTaskDelay(pdMS_TO_TICKS(100));
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
 
@@ -1024,6 +1272,8 @@ extern "C" void app_main(void)
 
     hold_power();
     nav_model_init();
+    /* 尽早 init WiFi 驱动（不开 AP），避免发图时内部 DMA 已碎导致 OOM */
+    wifi_map_init();
     alloc_fb();
     init_lcd();
     backlight_on();
@@ -1035,7 +1285,8 @@ extern "C" void app_main(void)
     }
 
     ble_nav_start();
+    /* SoftAP 默认关；手机发图前 BLE 0x10 临时开，传完关，避免抢 BLE 导航 */
     xTaskCreate(input_task, "input", 4096, NULL, 3, NULL);
     xTaskCreate(ui_task, "ui", 24576, NULL, 4, NULL);
-    ESP_LOGI(TAG, "bike hud ready");
+    ESP_LOGI(TAG, "bike hud ready (SoftAP on-demand via BLE 0x10)");
 }

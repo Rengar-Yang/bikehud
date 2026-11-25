@@ -39,7 +39,7 @@ object Proto {
         maneuver: Int,
         latE7: Int,
         lngE7: Int,
-        zoom: Int,
+        localHour: Int,
         name: String
     ): ByteArray {
         val raw = name.toByteArray(Charsets.UTF_8)
@@ -54,7 +54,8 @@ object Proto {
         out[15] = maneuver.toByte()
         u32(latE7).copyInto(out, 16)
         u32(lngE7).copyInto(out, 20)
-        out[24] = zoom.toByte()
+        // 原先 zoom 位改发本地小时 0..23，供码表昼夜主题
+        out[24] = localHour.coerceIn(0, 23).toByte()
         if (n > 0) raw.copyInto(out, 25, 0, n)
         return out
     }
@@ -91,4 +92,10 @@ object Proto {
         payload.copyInto(out, 5)
         return out
     }
+
+    /** 打开码表 SoftAP，准备收大地图 */
+    fun wifiOn(): ByteArray = byteArrayOf(0x10)
+
+    /** 关闭 SoftAP，把射频还给 BLE */
+    fun wifiOff(): ByteArray = byteArrayOf(0x11)
 }

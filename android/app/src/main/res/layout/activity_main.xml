@@ -193,7 +193,7 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:max="310"
-                android:progress="70" />
+                android:progress="30" />
         </LinearLayout>
 
         <LinearLayout

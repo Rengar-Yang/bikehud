@@ -14,6 +14,7 @@ typedef struct {
     uint16_t path, minor, minor_case, street, street_case, major, major_case, highway, highway_case;
     uint16_t cycle, rail, route, route_case, walked, walked_case;
     uint16_t panel, panel_hi, text, text_dim, label_bg, label_text;
+    uint16_t sky, horizon; /* 2.5D 时的天空：顶部和地平线 */
     uint8_t panel_alpha;
     bool dark;
 } palette_t;

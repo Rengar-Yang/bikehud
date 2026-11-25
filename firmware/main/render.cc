@@ -44,40 +44,44 @@ static const palette_t kDay = {
     .text_dim = RGB(190, 196, 206),
     .label_bg = RGB(255, 255, 255),
     .label_text = RGB(40, 48, 60),
+    .sky = RGB(126, 182, 238),
+    .horizon = RGB(226, 236, 246),
     .panel_alpha = 196,
     .dark = false,
 };
 
 static const palette_t kNight = {
-    .ground = RGB(18, 26, 38),
-    .block = RGB(25, 35, 50),
-    .park = RGB(26, 78, 54),
-    .tree = RGB(36, 104, 66),
-    .water = RGB(24, 90, 146),
-    .stream = RGB(36, 156, 210),
-    .building = RGB(38, 50, 66),
-    .building_edge = RGB(52, 66, 86),
-    .path = RGB(52, 62, 78),
-    .minor = RGB(56, 68, 86),
-    .minor_case = RGB(28, 38, 52),
-    .street = RGB(74, 88, 108),
-    .street_case = RGB(30, 40, 54),
-    .major = RGB(108, 122, 144),
-    .major_case = RGB(34, 44, 58),
-    .highway = RGB(178, 142, 78),
-    .highway_case = RGB(62, 52, 40),
-    .cycle = RGB(54, 132, 206),
-    .rail = RGB(88, 94, 108),
-    .route = RGB(244, 64, 204),
-    .route_case = RGB(110, 18, 90),
-    .walked = RGB(92, 98, 110),
-    .walked_case = RGB(38, 42, 52),
-    .panel = RGB(4, 6, 10),
+    .ground = RGB(24, 26, 31),
+    .block = RGB(30, 33, 39),
+    .park = RGB(30, 50, 40),
+    .tree = RGB(40, 68, 52),
+    .water = RGB(20, 44, 70),
+    .stream = RGB(46, 92, 136),
+    .building = RGB(50, 54, 63),
+    .building_edge = RGB(78, 84, 97),
+    .path = RGB(56, 60, 68),
+    .minor = RGB(58, 62, 71),
+    .minor_case = RGB(24, 26, 31),
+    .street = RGB(80, 85, 96),
+    .street_case = RGB(30, 32, 38),
+    .major = RGB(150, 128, 92),
+    .major_case = RGB(44, 40, 34),
+    .highway = RGB(204, 148, 82),
+    .highway_case = RGB(58, 44, 30),
+    .cycle = RGB(62, 128, 196),
+    .rail = RGB(84, 88, 98),
+    .route = RGB(255, 86, 178),
+    .route_case = RGB(70, 16, 50),
+    .walked = RGB(96, 100, 110),
+    .walked_case = RGB(30, 32, 38),
+    .panel = RGB(6, 7, 9),
     .panel_hi = RGB(255, 132, 30),
-    .text = RGB(248, 248, 250),
-    .text_dim = RGB(168, 176, 190),
-    .label_bg = RGB(16, 22, 32),
-    .label_text = RGB(220, 226, 236),
+    .text = RGB(242, 243, 245),
+    .text_dim = RGB(160, 166, 176),
+    .label_bg = RGB(36, 39, 46),
+    .label_text = RGB(222, 225, 230),
+    .sky = RGB(8, 9, 13),
+    .horizon = RGB(46, 50, 62),
     .panel_alpha = 206,
     .dark = true,
 };
@@ -563,8 +567,8 @@ static int zoom_w(float z, float base, int min)
  * 俯视时屏幕坐标就是 (cx+fx, cy-fy)；倾斜时绕水平轴转 pitch，再做透视。
  * tilt=0 时公式退化成俯视，所以 tilt 连续变化就是过渡动画。 */
 
-#define CAM_D 380.0f          /* 相机到观察点的距离，平面像素 */
-#define CAM_PITCH_MAX 52.0f   /* 完全倾斜时的俯仰角 */
+#define CAM_D 300.0f          /* 相机到观察点的距离，平面像素 */
+#define CAM_PITCH_MAX 63.0f   /* 完全倾斜时的俯仰角；地平线会进入画面 */
 #define CAM_NEAR 0.3f         /* 深度小于 CAM_D*CAM_NEAR 的点算在相机后面 */
 
 static struct {
@@ -574,6 +578,7 @@ static struct {
     float ps, pc;      /* pitch 的 sin/cos */
     float tilt;
     float near_fy;     /* 平面 fy 小于它就在近裁剪面后面 */
+    float hy;          /* 地平线的屏幕 y */
     bool tilted;
 } cam;
 
@@ -597,6 +602,65 @@ static void cam_setup(const map_view_t *v)
     cam.pc = cosf(th);
     cam.tilted = cam.tilt > 0.002f;
     cam.near_fy = cam.tilted ? -(1.0f - CAM_NEAR) * CAM_D / cam.ps : -1e9f;
+    cam.hy = cam.tilted ? cam.cy - CAM_D * cam.pc / cam.ps : -1e9f;
+}
+
+static uint16_t sky_at(int y)
+{
+    float hy = cam.hy;
+    int a = hy > 1.0f ? (int)(255.0f * (float)y / hy) : 255;
+    return blend(pal->sky, pal->horizon, (uint8_t)(a < 0 ? 0 : (a > 255 ? 255 : a)));
+}
+
+/* 地平线以上画天空渐变 */
+static void draw_sky(void)
+{
+    if (!cam.tilted || cam.hy <= 0.0f) {
+        return;
+    }
+    int hy = (int)cam.hy;
+    for (int y = 0; y <= hy && y < VIEW_H; y++) {
+        uint16_t c = sky_at(y);
+        uint16_t *row = fb + y * VIEW_W;
+        for (int x = 0; x < VIEW_W; x++) {
+            row[x] = c;
+        }
+    }
+}
+
+/* 地平线附近的雾：远处的路和楼渐渐融进天色，也盖住地图数据的边缘 */
+static void draw_haze(void)
+{
+    if (!cam.tilted || cam.hy < -30.0f) {
+        return;
+    }
+    const int below = 46;
+    const int above = 30;
+    int hy = (int)cam.hy;
+    int strength = (int)(cam.tilt * cam.tilt * 255.0f);
+    for (int y = hy - above; y <= hy + below; y++) {
+        if ((unsigned)y >= VIEW_H) {
+            continue;
+        }
+        int a;
+        uint16_t c;
+        if (y < hy) {
+            a = 150 + 80 * (y - (hy - above)) / above;
+            c = sky_at(y);
+        } else {
+            float t = 1.0f - (float)(y - hy) / (float)below;
+            a = (int)(235.0f * t * t);
+            c = pal->horizon;
+        }
+        a = a * strength / 255;
+        if (a <= 0) {
+            continue;
+        }
+        uint16_t *row = fb + y * VIEW_W;
+        for (int x = 0; x < VIEW_W; x++) {
+            row[x] = blend(row[x], c, (uint8_t)a);
+        }
+    }
 }
 
 static inline void to_flat(float e, float n, float *fx, float *fy)
@@ -892,7 +956,7 @@ static void draw_buildings_3d(const vec_geom_t *g, const map_view_t *v)
 
     static int gx[256], gy[256], rx[256], ry[256];
     uint16_t roof = pal->building;
-    uint16_t wall = pal->dark ? pal->building_edge : pal->building;
+    uint16_t wall = pal->building;
     uint16_t edge = v->mpp < 1.8f ? pal->building_edge : pal->building;
     float lx = -0.7f, ly = 0.7f; /* 屏幕坐标：光从左前方来 */
     for (int b = 0; b < nb; b++) {
@@ -1277,6 +1341,7 @@ void rd_map(const vec_geom_t *g, const map_view_t *v, const rect_t *avoid, int n
         return;
     }
     project_all(g, v);
+    draw_sky();
     float z = 1.55f / v->mpp;
     if (z < 0.5f) {
         z = 0.5f;
@@ -1316,6 +1381,7 @@ void rd_map(const vec_geom_t *g, const map_view_t *v, const rect_t *avoid, int n
     if (buildings_3d) {
         draw_buildings_3d(g, v);
     }
+    draw_haze();
     draw_route(g, v, w_route);
     if (!v->clean) {
         place_pois(g, v, avoid, navoid, labels, nlabels);

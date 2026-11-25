@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 夜间：灰黑。 -->
+<!-- 夜间：灰黑底，琥珀色强调。 -->
 <resources>
     <color name="bg">#0E0F12</color>
     <color name="card">#F2191B1F</color>
@@ -9,16 +9,16 @@
     <color name="text">#ECEEF2</color>
     <color name="text2">#B4BAC4</color>
     <color name="muted">#7D838D</color>
-    <color name="accent">#D9DDE3</color>
-    <color name="primary_start">#5E6470</color>
-    <color name="primary_end">#40454E</color>
-    <color name="on_primary">#FFFFFF</color>
+    <color name="accent">#FFB466</color>
+    <color name="primary_start">#F5A04A</color>
+    <color name="primary_end">#DB7A2C</color>
+    <color name="on_primary">#1A1208</color>
     <color name="track">#2A2D33</color>
     <color name="ghost">#1AFFFFFF</color>
     <color name="ghost_stroke">#33FFFFFF</color>
     <color name="divider">#1AFFFFFF</color>
-    <color name="section">#9AA0AA</color>
+    <color name="section">#E0A060</color>
     <color name="switch_thumb_off">#8A9099</color>
     <color name="switch_track_off">#33363D</color>
-    <color name="route">#5B9BFF</color>
+    <color name="route">#FF56B2</color>
 </resources>

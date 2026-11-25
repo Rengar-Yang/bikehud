@@ -204,7 +204,7 @@ static void input_task(void *arg)
             }
             up.held = true;
             dn.held = true;
-        } else {
+            } else {
             both_at = 0;
             if (!u && !d) {
                 both_fired = false;
@@ -443,7 +443,7 @@ static const ui_theme_t kUiDay = {
     0xF2F6FB, 0xFFFFFF, 0x18212E, 0x6A7687, 0x2F7BFF, 0x5AB0FF, 0x2F7BFF, 0xFFFFFF, 0xD5DEEA, 250,
 };
 static const ui_theme_t kUiNight = {
-    0x0C0D10, 0x1C1E23, 0xE6E8EC, 0x8A9099, 0x4A505B, 0x6B727E, 0xB9BFC8, 0xFFFFFF, 0x2A2D33, 245,
+    0x0E0F12, 0x1D1F24, 0xE8EAEE, 0x8C929C, 0xF29A3E, 0xFFC27A, 0xFFB466, 0x1A1208, 0x2C2F36, 245,
 };
 static const ui_theme_t *ui = &kUiNight;
 static int ui_night_applied = -1;
@@ -720,8 +720,8 @@ static void menu_activate(void)
     case SET_LEAD: {
         int v = settings_get(SET_LEAD);
         settings_set(SET_LEAD, (uint8_t)(v == 0 ? 3 : (v == 3 ? 6 : 0)));
-        break;
-    }
+            break;
+        }
     case SET_VIEW:
     case SET_ORIENT:
     case SET_AUTOZOOM:
@@ -1008,11 +1008,11 @@ static void render_map_page(const hud_flags_t *hf, const palette_t *pal, map_lab
     v.north = disp_n;
     v.rot_deg = heading_up ? disp_b : 0.0f;
     v.arrow_deg = heading_up ? 0.0f : disp_b;
-    v.mpp = 1.55f / disp_scale / (1.0f + 0.25f * tilt);
+    v.mpp = 1.55f / disp_scale / (1.0f + 0.35f * tilt);
     v.tilt = tilt;
     v.cx = VIEW_W / 2;
     int cy_flat = heading_up ? 146 : 124;
-    v.cy = (int)lroundf((float)cy_flat + (174.0f - (float)cy_flat) * tilt);
+    v.cy = (int)lroundf((float)cy_flat + (176.0f - (float)cy_flat) * tilt);
     v.clean = settings_get(SET_CLEAN) != 0;
     v.erase_walked = settings_get(SET_WALKED) != 0;
     v.show_names = settings_get(SET_NAMES) != 0;
@@ -1276,8 +1276,8 @@ static void ui_task(void *arg)
         last = now;
         handle_events();
 
-        nav_view_t nav;
-        nav_copy_view(&nav);
+    nav_view_t nav;
+    nav_copy_view(&nav);
         if (geom != NULL && nav_copy_geom(geom, &geom_ver)) {
             have_geom = true;
             pose_snap = true;
@@ -1352,8 +1352,8 @@ static void ui_task(void *arg)
                 lv_obj_align(lbl_toast, LV_ALIGN_TOP_MID, 0, 70);
             }
             show(lbl_toast, toast_on);
-            lvgl_port_unlock();
-        }
+    lvgl_port_unlock();
+}
 
         int64_t spent = esp_timer_get_time() - now;
         int wait_ms = 66 - (int)(spent / 1000);

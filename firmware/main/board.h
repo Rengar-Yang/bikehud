@@ -21,15 +21,51 @@
 #define VIEW_W 240
 #define VIEW_H 240
 
-/* 一帧地图：道路、街区、水系、建筑、地名和图标点。 */
-#define VEC_MAX_PTS 4200
-#define VEC_MAX_ROADS 640
-#define VEC_MAX_LABELS 80
-#define VEC_LABEL_CHARS 19
-#define VEC_MAX_BYTES (48 * 1024)
+#define FW_VER_MAJOR 2
+#define FW_VER_MINOR 0
+
+/* 一帧地图：道路、街区、水系、建筑、地名和兴趣点。都在 PSRAM 里。 */
+#define VEC_MAX_PTS 16000
+#define VEC_MAX_ROADS 3000
+#define VEC_MAX_LABELS 48
+#define VEC_MAX_POIS 240
+#define VEC_LABEL_CHARS 25
+#define VEC_MAX_RAW (200 * 1024)
+#define VEC_MAX_Z (160 * 1024)
+
+/* 和手机 MapVec.kt 同一套分类 */
+#define CLS_MINOR 0
+#define CLS_STREET 1
+#define CLS_MAJOR 2
+#define CLS_ROUTE 3
+#define CLS_CYCLE 4
+#define CLS_RAIL 5
+#define CLS_PATH 6
+#define CLS_HIGHWAY 7
+#define CLS_BUILDING 10
+#define CLS_PARK 11
+#define CLS_WATER 12
+#define CLS_BLOCK 13
+#define CLS_STREAM 15
 #define CLS_LABEL 20
-#define CLS_ICON_LIGHT 21
-#define CLS_ICON_CAMERA 22
-#define CLS_ICON_SPEED 23
-#define CLS_ICON_SUBWAY 24
-#define CLS_ICON_SHOP 25
+#define CLS_POI 21
+/* 带高度的建筑：cls, 高度(米), n, 点... ；解析后按 CLS_BUILDING 存 */
+#define CLS_BUILDING_H 22
+
+#define POI_LIGHT 1
+#define POI_CAMERA 2
+#define POI_LIMIT 3
+#define POI_SUBWAY 4
+#define POI_BUS 5
+#define POI_MARKET 6
+#define POI_STORE 7
+#define POI_TOILET 8
+#define POI_FUEL 9
+#define POI_HOSPITAL 10
+#define POI_BIKE 11
+#define POI_WATER 12
+#define POI_FOOD 13
+#define POI_SIGHT 14
+#define POI_SCHOOL 15
+#define POI_PARKING 16
+#define POI_TYPES 17

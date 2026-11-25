@@ -1,579 +1,466 @@
 package com.bikehud.nav
 
-import org.json.JSONArray
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
-import java.util.Locale
+import java.io.ByteArrayOutputStream
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
- * 把道路、街区、水系、建筑和地名收成一帧坐标。
- * 采样点沿整条路线排开，并一定包含终点，避免走到终点后变成空白。
+ * 把缓存里的瓦片、路线和兴趣点打成一帧 v3 原始记录（发送前再整体 deflate）。
+ * 坐标是相对帧中心的米，和固件 111320·cos(lat) / 110540 同一换算。
  */
 object MapVec {
-    class Packet(
-        val payload: ByteArray,
-        val ways: Int,
-        val points: Int,
-        val basemap: Boolean
+    class Options(
+        val poiMask: Set<Int>,
+        val buildings: Boolean,
+        val halfM: Double = 1700.0
     )
 
-    fun build(center: LatLng, route: RideRoute?, amapKey: String): Packet {
-        val spots = samples(center, route)
-        val elements = fetchElements(spots)
-        val icons = ArrayList<Amap.MapIcon>()
-        if (amapKey.isNotBlank()) {
-            /* 只在当前位置与前方一点拉 POI，加快下载；红绿灯优先多 spot */
-            val iconSpots = ArrayList<LatLng>()
-            iconSpots.add(center)
-            if (spots.size > 1) iconSpots.add(spots[minOf(1, spots.lastIndex)])
-            if (spots.size > 3) iconSpots.add(spots[spots.size / 2])
-            for (spot in iconSpots.distinctBy { "${(it.lng * 200).toInt()},${(it.lat * 200).toInt()}" }) {
-                try {
-                    icons.addAll(Amap.mapIcons(amapKey, spot))
-                } catch (_: Exception) {
+    class Packet(
+        val raw: ByteArray,
+        val shapes: Int,
+        val points: Int,
+        val pois: Int,
+        val labels: Int,
+        val tilesReady: Int,
+        val tilesTotal: Int
+    )
+
+    private const val MAX_PTS = 15800
+    private const val MAX_SHAPES = 2900
+    private const val ROUTE_PTS = 2400
+    private const val MAX_POIS = 230
+    private const val MAX_LABELS = 46
+    private const val MAX_RAW = 190_000
+    private const val NAME_BYTES = 24
+
+    private class Cand(val cls: Int, val pts: IntArray, val score: Double, val h: Int = 0)
+    private const val CLS_BUILDING_H = 22
+    private class PoiOut(val type: Int, val e: Int, val n: Int, val value: Int, val flags: Int, val name: String, val score: Double)
+
+    fun build(
+        center: LatLng,
+        rider: LatLng,
+        route: RideRoute?,
+        features: RouteFeatures?,
+        riderAlong: Double,
+        opts: Options
+    ): Packet {
+        val cosLat = cos(Math.toRadians(center.lat))
+        val kx = 111320.0 * cosLat
+        val ky = 110540.0
+        val half = opts.halfM
+        val keys = OsmStore.keysFor(center, half + 80)
+        val tiles = keys.mapNotNull { OsmStore.tile(it) }
+        val riderE = (rider.lng - center.lng) * kx
+        val riderN = (rider.lat - center.lat) * ky
+
+        fun ex(x: Int) = (x / 1e7 - center.lng) * kx
+        fun ny(y: Int) = (y / 1e7 - center.lat) * ky
+
+        val cands = ArrayList<Cand>()
+        val roadNames = HashMap<String, Triple<Double, Double, Double>>()
+        val seenWays = HashSet<Long>()
+        val pad = 60.0
+        for (tile in tiles) {
+            for (w in tile.ways) {
+                if (!seenWays.add(w.id)) continue
+                if (w.cls == OsmStore.CLS_BUILDING && !opts.buildings) continue
+                val n = w.size
+                val es = DoubleArray(n)
+                val ns = DoubleArray(n)
+                var minE = Double.MAX_VALUE
+                var maxE = -Double.MAX_VALUE
+                var minN = Double.MAX_VALUE
+                var maxN = -Double.MAX_VALUE
+                for (i in 0 until n) {
+                    es[i] = ex(w.xy[i * 2])
+                    ns[i] = ny(w.xy[i * 2 + 1])
+                    if (es[i] < minE) minE = es[i]
+                    if (es[i] > maxE) maxE = es[i]
+                    if (ns[i] < minN) minN = ns[i]
+                    if (ns[i] > maxN) maxN = ns[i]
+                }
+                if (maxE < -half - pad || minE > half + pad || maxN < -half - pad || minN > half + pad) continue
+                val area = isArea(w.cls)
+                if (area) {
+                    if (maxE - minE > 6000 || maxN - minN > 6000) continue
+                    if (w.cls == OsmStore.CLS_BUILDING && maxE - minE < 4 && maxN - minN < 4) continue
+                    val d = distTo(es, ns, riderE, riderN)
+                    if (w.cls == OsmStore.CLS_BUILDING && d > 900) continue
+                    val pts = quantize(simplify(es, ns, 0, n, epsOf(w.cls)))
+                    if (pts.size >= 6) cands.add(Cand(w.cls, pts, d * weight(w.cls), if (w.cls == OsmStore.CLS_BUILDING) w.speed else 0))
+                    continue
+                }
+                var i = 0
+                while (i < n) {
+                    while (i < n && !inside(es[i], ns[i], half + pad)) i++
+                    if (i >= n) break
+                    val start = (i - 1).coerceAtLeast(0)
+                    while (i < n && inside(es[i], ns[i], half + pad)) i++
+                    val end = (i + 1).coerceAtMost(n)
+                    if (end - start >= 2) {
+                        val pts = quantize(simplify(es, ns, start, end, epsOf(w.cls)))
+                        if (pts.size >= 4) {
+                            val d = distTo(es, ns, riderE, riderN, start, end)
+                            if (w.cls != OsmStore.CLS_NAMELINE) cands.add(Cand(w.cls, pts, d * weight(w.cls)))
+                            if (w.name.length >= 2) {
+                                val mid = (start + end) / 2
+                                val prev = roadNames[w.name]
+                                if (prev == null || d < prev.third) roadNames[w.name] = Triple(es[mid], ns[mid], d)
+                            }
+                        }
+                    }
                 }
             }
         }
-        return pack(center, route, elements, emptyList(), icons)
+
+        val buf = ByteArrayOutputStream(64 * 1024)
+        var shapes = 0
+        var points = 0
+
+        val route3 = routeShapes(route, riderAlong, center, kx, ky)
+        for (pts in route3) {
+            if (points + pts.size / 2 > ROUTE_PTS) break
+            points += emitShape(buf, OsmStore.CLS_ROUTE, pts)
+            shapes += (pts.size / 2 + 253) / 254
+        }
+
+        cands.sortBy { it.score }
+        for (c in cands) {
+            val np = c.pts.size / 2
+            if (points + np > MAX_PTS) continue
+            if (shapes + (np + 253) / 254 > MAX_SHAPES) break
+            if (buf.size() > MAX_RAW - 12000) break
+            points += emitShape(buf, c.cls, c.pts, c.h)
+            shapes += (np + 253) / 254
+        }
+
+        val pois = collectPois(keys, tiles, features, riderAlong, center, kx, ky, riderE, riderN, half, opts)
+        var poiCount = 0
+        for (p in pois) {
+            if (poiCount >= MAX_POIS || buf.size() > MAX_RAW - 2000) break
+            buf.write(OsmStore.CLS_POI)
+            buf.write(p.type)
+            zz(buf, p.e)
+            zz(buf, p.n)
+            buf.write(p.value.coerceIn(0, 255))
+            buf.write(p.flags)
+            name(buf, p.name)
+            poiCount++
+        }
+
+        val labels = ArrayList<Triple<Double, Double, String>>()
+        val labelSeen = HashSet<String>()
+        val areaLabels = tiles.flatMap { t -> t.spots.filter { it.type == Poi.LABEL } }
+            .map { Triple(ex(it.x), ny(it.y), it.name) }
+            .filter { inside(it.first, it.second, half) }
+            .sortedBy { hyp(it.first - riderE, it.second - riderN) }
+        for (l in areaLabels) {
+            if (labels.size >= 30) break
+            if (labelSeen.add(l.third)) labels.add(l)
+        }
+        val roads = roadNames.entries.sortedBy { it.value.third }
+        for ((nm, v) in roads) {
+            if (labels.size >= MAX_LABELS) break
+            if (inside(v.first, v.second, half) && labelSeen.add(nm)) labels.add(Triple(v.first, v.second, nm))
+        }
+        for ((e, n, nm) in labels) {
+            buf.write(OsmStore.CLS_LABEL)
+            zz(buf, e.roundToInt())
+            zz(buf, n.roundToInt())
+            name(buf, nm)
+        }
+        return Packet(buf.toByteArray(), shapes, points, poiCount, labels.size, tiles.size, keys.size)
     }
 
-    /** 仅路线，立刻发到码表，等完整底图。 */
-    fun buildRouteOnly(center: LatLng, route: RideRoute?): Packet {
-        val buf = java.io.ByteArrayOutputStream(2048)
-        var roads = 0
-        var stored = 0
-        val line = routeSlice(route, center)
-        if (line.size >= 2) {
-            var start = 0
-            while (start < line.size - 1 && roads < 40) {
-                val n = minOf(40, line.size - start)
-                if (n < 2) break
-                if (!emit(buf, CLS_ROUTE, line.subList(start, start + n))) break
-                roads++
-                stored += n
-                if (start + n >= line.size) break
-                start += n - 1
+    private fun collectPois(
+        keys: List<Long>,
+        tiles: List<Tile>,
+        features: RouteFeatures?,
+        riderAlong: Double,
+        center: LatLng,
+        kx: Double,
+        ky: Double,
+        riderE: Double,
+        riderN: Double,
+        half: Double,
+        opts: Options
+    ): List<PoiOut> {
+        fun ex(x: Int) = (x / 1e7 - center.lng) * kx
+        fun ny(y: Int) = (y / 1e7 - center.lat) * ky
+        val out = ArrayList<PoiOut>()
+        val mask = opts.poiMask
+
+        if (features != null) {
+            val marks = features.lights + features.cameras + features.limitMarks.filter { it.value > 0 }
+            for (m in marks) {
+                if (m.type !in mask) continue
+                if (m.along < riderAlong - 200) continue
+                val e = ex(m.x)
+                val n = ny(m.y)
+                if (!inside(e, n, half)) continue
+                val ahead = m.along >= riderAlong - 10
+                out.add(PoiOut(m.type, e.roundToInt(), n.roundToInt(), m.value, if (ahead) 1 else 0, "",
+                    -1e6 + Poi.rank(m.type) * 1e4 + abs(m.along - riderAlong)))
             }
         }
-        return Packet(buf.toByteArray(), roads, stored, roads > 0)
-    }
 
-    private class Shape(val cls: Int, val pts: List<Pair<Double, Double>>, val near: Double)
-
-    private fun samples(center: LatLng, route: RideRoute?): List<LatLng> {
-        val out = ArrayList<LatLng>()
-        out.add(center)
-        if (route == null || route.points.size < 2 || route.cum.size < 2) return out
-        val along = route.progress(center.lng, center.lat).along
-        val end = route.cum.last()
-        var dist = along + 900.0
-        var n = 0
-        while (dist < end - 150 && n < 6) {
-            out.add(route.pose(dist.coerceAtMost(end)).first)
-            dist += 1000.0
-            n++
+        val spots = ArrayList<Spot>()
+        for (k in keys) OsmStore.amap(k)?.let { spots.addAll(it) }
+        val amapCount = spots.size
+        for (t in tiles) {
+            for (s in t.spots) {
+                if (s.type == Poi.LABEL) continue
+                if (s.type in OsmStore.AMAP_TYPES && nearSame(spots, amapCount, s)) continue
+                spots.add(s)
+            }
         }
-        val dest = route.points.last()
-        val far = Geo.haversine(center.lng, center.lat, dest.lng, dest.lat)
-        if (far < 24000 && out.none { Geo.haversine(it.lng, it.lat, dest.lng, dest.lat) < 450 }) {
-            out.add(dest)
+        var offLights = 0
+        var offCams = 0
+        val kept = ArrayList<PoiOut>()
+        for (s in spots) {
+            if (s.type !in mask) continue
+            val e = ex(s.x)
+            val n = ny(s.y)
+            if (!inside(e, n, half)) continue
+            if (features != null && (s.type == Poi.LIGHT || s.type == Poi.CAMERA)) {
+                val pr = features.project(s.x / 1e7, s.y / 1e7)
+                if (pr != null && pr.second < 30) continue
+            }
+            val gap = if (s.type == Poi.LIGHT) 35.0 else if (s.name.isEmpty()) 25.0 else 80.0
+            val dupe = kept.any {
+                it.type == s.type && (s.type == Poi.LIGHT || it.name == s.name) &&
+                    abs(it.e - e) < gap && abs(it.n - n) < gap
+            }
+            if (dupe) continue
+            var flags = 0
+            if (features != null) {
+                val pr = features.project(s.x / 1e7, s.y / 1e7)
+                if (pr != null && pr.second < 35 && pr.first > riderAlong - 20) flags = 1
+            }
+            val d = hyp(e - riderE, n - riderN)
+            val showName = if (s.type in NAMED) s.name else ""
+            kept.add(PoiOut(s.type, e.roundToInt(), n.roundToInt(), s.value, flags, showName,
+                Poi.rank(s.type) * 60.0 + d - flags * 600.0))
         }
+        kept.sortBy { it.score }
+        for (p in kept) {
+            if (p.flags == 0 && p.type == Poi.LIGHT && ++offLights > OFF_ROUTE_LIGHTS) continue
+            if (p.flags == 0 && p.type == Poi.CAMERA && ++offCams > OFF_ROUTE_CAMS) continue
+            out.add(p)
+        }
+        out.sortBy { it.score }
         return out
     }
 
-    private fun fetchElements(spots: List<LatLng>): JSONArray? {
-        val queries = listOf(query(spots, true), query(spots, false))
-        for ((index, q) in queries.withIndex()) {
-            for (endpoint in ENDPOINTS) {
-                try {
-                    val root = JSONObject(post(endpoint, q))
-                    val elements = root.optJSONArray("elements") ?: continue
-                    val remark = root.optString("remark")
-                    if (remark.contains("error", true) && elements.length() == 0) {
-                        throw IllegalStateException("路网服务暂时不可用")
-                    }
-                    return elements
-                } catch (e: Exception) {
-                    if (e.message == "这一带路网太大" && index == 0) break
-                }
-            }
+    private const val OFF_ROUTE_LIGHTS = 40
+    private const val OFF_ROUTE_CAMS = 15
+
+    /** 高德里已有的点：同类且相距 80 米内，或同名且相距 300 米内。 */
+    private fun nearSame(src: List<Spot>, n: Int, s: Spot): Boolean {
+        for (i in 0 until n) {
+            val a = src[i]
+            if (a.type != s.type) continue
+            val dx = abs(a.x - s.x)
+            val dy = abs(a.y - s.y)
+            if (dx < 9000 && dy < 7200) return true
+            if (a.name == s.name && s.name.isNotEmpty() && dx < 34000 && dy < 27000) return true
         }
-        return null
+        return false
     }
 
-    private fun query(spots: List<LatLng>, buildings: Boolean): String {
-        val sb = StringBuilder("[out:json][timeout:20];(")
-        for (spot in spots) {
-            val wgs = Geo.gcjToWgs(spot.lng, spot.lat)
-            val lat = String.format(Locale.US, "%.5f", wgs.lat)
-            val lon = String.format(Locale.US, "%.5f", wgs.lng)
-            sb.append("way[\"highway\"](around:800,$lat,$lon);")
-            sb.append("way[\"natural\"=\"water\"](around:900,$lat,$lon);")
-            sb.append("way[\"waterway\"](around:900,$lat,$lon);")
-            sb.append("way[\"leisure\"~\"park|garden|pitch|playground\"](around:800,$lat,$lon);")
-            sb.append("way[\"landuse\"~\"grass|forest|meadow|recreation_ground|residential|commercial\"](around:800,$lat,$lon);")
-            if (buildings) sb.append("way[\"building\"](around:420,$lat,$lon);")
-            /* OSM 红绿灯；地名节点不拉，屏上不叠汉字且能加快 Overpass */
-            sb.append("node[\"highway\"=\"traffic_signals\"](around:1000,$lat,$lon);")
-        }
-        sb.append(");out geom;")
-        return sb.toString()
-    }
+    private val NAMED = setOf(Poi.SUBWAY, Poi.MARKET, Poi.HOSPITAL, Poi.SIGHT, Poi.SCHOOL, Poi.STORE, Poi.BUS, Poi.TOILET, Poi.FUEL)
 
-    private fun pack(
-        center: LatLng,
-        route: RideRoute?,
-        elements: JSONArray?,
-        amapNames: List<Pair<LatLng, String>>,
-        amapIcons: List<Amap.MapIcon>
-    ): Packet {
-        val cosLat = cos(Math.toRadians(center.lat))
-        val shapes = ArrayList<Shape>()
-        val labels = ArrayList<Triple<Double, Double, String>>()
-        val osmIcons = ArrayList<Triple<Double, Double, Int>>()
-        if (elements != null) {
-            for (i in 0 until elements.length()) {
-                val el = elements.optJSONObject(i) ?: continue
-                when (el.optString("type")) {
-                    "node" -> readNode(el, center, cosLat, labels, osmIcons)
-                    "way" -> readWay(el, center, cosLat, shapes)
-                }
-            }
-        }
-        for ((at, name) in amapNames) {
-            val (e, n) = meters(at, center, cosLat)
-            if (e * e + n * n < 24000.0 * 24000.0) labels.add(Triple(e, n, name))
-        }
-        val iconPts = ArrayList<Triple<Double, Double, Int>>()
-        val iconSeen = HashSet<String>()
-        fun addIcon(e: Double, n: Double, kind: Int) {
-            if (e * e + n * n >= 24000.0 * 24000.0) return
-            val key = "$kind:${(e / 8).roundToInt()}:${(n / 8).roundToInt()}"
-            if (!iconSeen.add(key)) return
-            iconPts.add(Triple(e, n, kind))
-        }
-        for ((e, n, kind) in osmIcons) addIcon(e, n, kind)
-        for (icon in amapIcons) {
-            val (e, n) = meters(icon.at, center, cosLat)
-            addIcon(e, n, icon.kind)
-        }
-        val dest = route?.points?.lastOrNull()?.let { meters(it, center, cosLat) }
-        val blocks = pick(shapes, CLS_BLOCK, 36, 24, dest)
-        val parks = pick(shapes, CLS_PARK, 40, 24, dest)
-        val waters = pick(shapes, CLS_WATER, 24, 16, dest)
-        val streams = pick(shapes, CLS_STREAM, 30, 16, dest)
-        val buildings = pick(shapes, CLS_BUILDING, 140, 80, dest)
-        val majors = pick(shapes, CLS_MAJOR, 80, 40, dest)
-        val streets = pick(shapes, CLS_STREET, 140, 70, dest)
-        val minors = pick(shapes, CLS_MINOR, 80, 40, dest)
-        val chosen = blocks + parks + waters + streams + buildings + majors + streets + minors
-        val buf = java.io.ByteArrayOutputStream(8192)
-        var roads = 0
-        var stored = 0
-        var basemap = false
-        /* 路线最先写入，保证屏上先有导航线 */
-        val line = routeSlice(route, center)
-        if (line.size >= 2) {
-            var start = 0
-            while (start < line.size - 1) {
-                val n = minOf(40, line.size - start)
-                if (n < 2) break
-                if (!emit(buf, CLS_ROUTE, line.subList(start, start + n))) break
-                roads++
-                stored += n
-                if (start + n >= line.size) break
-                start += n - 1
-            }
-        }
-        for (shape in chosen) {
-            if (roads >= 560 || stored >= 3600) break
-            val area = shape.cls == CLS_BUILDING || shape.cls == CLS_PARK || shape.cls == CLS_WATER || shape.cls == CLS_BLOCK
-            val eps = when (shape.cls) {
-                CLS_MAJOR -> 5.0
-                CLS_STREET -> 6.0
-                CLS_MINOR, CLS_STREAM -> 8.0
-                else -> 10.0
-            }
-            val parts = if (area) listOf(shape.pts) else chains(shape.pts, 22000.0)
-            for (part in parts) {
-                var q = quantize(simplify(part, eps))
-                if (area && q.size > 24) q = decimate(q, 24)
-                if (q.size < 2) continue
-                var start = 0
-                while (start < q.size - 1 && roads < 560 && stored < 3800) {
-                    val n = minOf(if (area) q.size else 40, q.size - start)
-                    if (n < 2) break
-                    val slice = q.subList(start, start + n)
-                    if (!emit(buf, shape.cls, slice)) break
-                    roads++
-                    stored += slice.size
-                    basemap = true
-                    if (area || start + n >= q.size) break
-                    start += n - 1
-                }
-            }
-        }
-        /* 先写图标（红绿灯优先），再写少量地名；屏上不叠地名，但保留不占图标名额 */
-        val icons = iconPts
-            .filter { it.third == 21 || it.third == 24 || it.third == 25 }
-            .sortedWith(
-                compareBy<Triple<Double, Double, Int>> {
-                    when (it.third) {
-                        21 -> 0
-                        24 -> 1
-                        else -> 2
-                    }
-                }.thenBy { it.first * it.first + it.second * it.second }
-            )
-            .take(64)
-        for ((e, n, kind) in icons) {
-            if (buf.size() + 7 > 47000 || roads >= 630) break
-            buf.write(kind)
-            buf.write(1)
-            putI16(buf, e.roundToInt())
-            putI16(buf, n.roundToInt())
-            buf.write(0)
-            roads++
-            basemap = true
-        }
-        return Packet(buf.toByteArray(), roads, stored, basemap)
-    }
-
-    private fun pick(all: List<Shape>, cls: Int, nearBike: Int, nearDest: Int, dest: Pair<Double, Double>?): List<Shape> {
-        val src = all.filter { it.cls == cls }
-        val bike = src.sortedBy { it.near }.take(nearBike)
-        if (dest == null) return bike
-        val around = src.filter { dist2(it.pts, dest) < 950.0 * 950.0 }
-            .sortedBy { dist2(it.pts, dest) }
-            .take(nearDest)
-        val out = LinkedHashSet<Shape>()
-        out.addAll(bike)
-        out.addAll(around)
-        return out.toList()
-    }
-
-    private fun readNode(
-        el: JSONObject,
-        center: LatLng,
-        cosLat: Double,
-        labels: MutableList<Triple<Double, Double, String>>,
-        icons: MutableList<Triple<Double, Double, Int>>
-    ) {
-        val tags = el.optJSONObject("tags") ?: return
-        val lat = el.optDouble("lat", Double.NaN)
-        val lon = el.optDouble("lon", Double.NaN)
-        if (lat.isNaN() || lon.isNaN()) return
-        val gcj = Geo.wgsToGcj(lon, lat)
-        val (e, n) = meters(gcj, center, cosLat)
-        if (e * e + n * n > 20000.0 * 20000.0) return
-        if (tags.optString("highway") == "traffic_signals") {
-            icons.add(Triple(e, n, 21))
-            return
-        }
-        val name = tags.optString("name").ifBlank { tags.optString("name:zh") }.trim()
-        if (name.length < 2) return
-        labels.add(Triple(e, n, name))
-    }
-
-    private fun readWay(el: JSONObject, center: LatLng, cosLat: Double, shapes: MutableList<Shape>) {
-        val tags = el.optJSONObject("tags") ?: return
-        val geom = el.optJSONArray("geometry") ?: return
-        val pts = ArrayList<Pair<Double, Double>>(geom.length())
-        for (k in 0 until geom.length()) {
-            val p = geom.optJSONObject(k) ?: continue
-            val lat = p.optDouble("lat", Double.NaN)
-            val lon = p.optDouble("lon", Double.NaN)
-            if (lat.isNaN() || lon.isNaN()) continue
-            val gcj = Geo.wgsToGcj(lon, lat)
-            pts.add(meters(gcj, center, cosLat))
-        }
-        if (pts.size < 2) return
-        val kind = kindOf(tags) ?: return
-        val drawn = if (kind == CLS_BUILDING) bbox(pts, 8.0, 180.0) else pts
-        if (drawn.size < 2) return
-        val span = spanOf(drawn)
-        val limit = when (kind) {
-            CLS_BUILDING -> 180.0
-            CLS_BLOCK -> 900.0
-            else -> 2200.0
-        }
-        if (span > limit) return
-        shapes.add(Shape(kind, drawn, dist2(drawn, 0.0 to 0.0)))
-    }
-
-    private fun kindOf(tags: JSONObject): Int? {
-        val highway = tags.optString("highway")
-        if (highway.isNotBlank()) {
-            if (highway !in HIGHWAYS) return null
-            return clsOf(highway)
-        }
-        if (tags.optString("building").isNotBlank() && tags.optString("building") != "no") return CLS_BUILDING
-        val natural = tags.optString("natural")
-        val waterway = tags.optString("waterway")
-        if (natural == "water" || natural == "bay" || waterway == "riverbank") return CLS_WATER
-        if (waterway.isNotBlank() && waterway != "dam") return CLS_STREAM
-        val leisure = tags.optString("leisure")
-        val landuse = tags.optString("landuse")
-        if (leisure in GREEN || landuse in GREEN) return CLS_PARK
-        if (landuse == "residential" || landuse == "commercial" || landuse == "retail") return CLS_BLOCK
-        return null
-    }
-
-    private fun bbox(pts: List<Pair<Double, Double>>, minSize: Double, maxSize: Double): List<Pair<Double, Double>> {
-        var minE = pts[0].first
-        var maxE = minE
-        var minN = pts[0].second
-        var maxN = minN
-        for (p in pts) {
-            if (p.first < minE) minE = p.first
-            if (p.first > maxE) maxE = p.first
-            if (p.second < minN) minN = p.second
-            if (p.second > maxN) maxN = p.second
-        }
-        if (maxE - minE < minSize && maxN - minN < minSize) return emptyList()
-        if (maxE - minE > maxSize || maxN - minN > maxSize) return emptyList()
-        return listOf(minE to maxN, maxE to maxN, maxE to minN, minE to minN)
-    }
-
-    private fun spanOf(pts: List<Pair<Double, Double>>): Double {
-        var minE = pts[0].first
-        var maxE = minE
-        var minN = pts[0].second
-        var maxN = minN
-        for (p in pts) {
-            if (p.first < minE) minE = p.first
-            if (p.first > maxE) maxE = p.first
-            if (p.second < minN) minN = p.second
-            if (p.second > maxN) maxN = p.second
-        }
-        val w = maxE - minE
-        val h = maxN - minN
-        return if (w > h) w else h
-    }
-
-    private fun routeSlice(route: RideRoute?, center: LatLng): List<Pair<Int, Int>> {
+    private fun routeShapes(route: RideRoute?, riderAlong: Double, center: LatLng, kx: Double, ky: Double): List<IntArray> {
         if (route == null || route.points.size < 2 || route.cum.size < 2) return emptyList()
-        val along = route.progress(center.lng, center.lat).along
-        val end = route.cum.last()
-        val from = (along - 600.0).coerceAtLeast(0.0)
-        val to = end
-        val cosLat = cos(Math.toRadians(center.lat))
-        val raw = ArrayList<Pair<Double, Double>>()
+        val from = (riderAlong - 1500.0).coerceAtLeast(0.0)
+        val limit = 9000.0
+        val es = ArrayList<Double>()
+        val ns = ArrayList<Double>()
         fun add(p: LatLng) {
-            val m = meters(p, center, cosLat)
-            if (m.first * m.first + m.second * m.second < 26000.0 * 26000.0) raw.add(m)
+            es.add((p.lng - center.lng) * kx)
+            ns.add((p.lat - center.lat) * ky)
         }
         add(route.pose(from).first)
         for (i in route.points.indices) {
-            val d = route.cum.getOrElse(i) { 0.0 }
-            if (d in from..to) add(route.points[i])
+            if (route.cum[i] > from) add(route.points[i])
         }
-        add(route.pose(to).first)
-        var q = quantize(simplify(raw, 4.0))
-        if (q.size > 240) q = quantize(simplify(raw, 12.0))
-        return q
-    }
-
-    private fun emit(buf: java.io.ByteArrayOutputStream, cls: Int, pts: List<Pair<Int, Int>>): Boolean {
-        if (pts.size < 2 || pts.size > 40) return false
-        if (buf.size() + 2 + pts.size * 4 > 47000) return false
-        buf.write(cls)
-        buf.write(pts.size)
-        for ((e, n) in pts) {
-            putI16(buf, e)
-            putI16(buf, n)
-        }
-        return true
-    }
-
-    private fun meters(p: LatLng, center: LatLng, cosLat: Double): Pair<Double, Double> {
-        val e = (p.lng - center.lng) * 111320.0 * cosLat
-        val n = (p.lat - center.lat) * 110540.0
-        return e to n
-    }
-
-    private fun dist2(pts: List<Pair<Double, Double>>, origin: Pair<Double, Double>): Double {
-        var best = Double.MAX_VALUE
-        val ox = origin.first
-        val oy = origin.second
-        for (p in pts) {
-            val dx = p.first - ox
-            val dy = p.second - oy
-            val d = dx * dx + dy * dy
-            if (d < best) best = d
-        }
-        return best
-    }
-
-    private fun chains(pts: List<Pair<Double, Double>>, radius: Double): List<List<Pair<Double, Double>>> {
-        val limit = radius * radius
-        val out = ArrayList<List<Pair<Double, Double>>>()
-        var cur = ArrayList<Pair<Double, Double>>()
-        for (p in pts) {
-            if (p.first * p.first + p.second * p.second > limit) {
-                if (cur.size >= 2) out.add(cur)
-                cur = ArrayList()
-            } else {
-                cur.add(p)
+        val out = ArrayList<IntArray>()
+        var i = 0
+        val n = es.size
+        val ea = es.toDoubleArray()
+        val na = ns.toDoubleArray()
+        while (i < n) {
+            while (i < n && !inside(ea[i], na[i], limit)) i++
+            if (i >= n) break
+            val start = (i - 1).coerceAtLeast(0)
+            while (i < n && inside(ea[i], na[i], limit)) i++
+            val end = (i + 1).coerceAtMost(n)
+            if (end - start >= 2) {
+                var eps = 1.5
+                var pts = quantize(simplify(ea, na, start, end, eps))
+                while (pts.size / 2 > ROUTE_PTS && eps < 40) {
+                    eps *= 2
+                    pts = quantize(simplify(ea, na, start, end, eps))
+                }
+                if (pts.size >= 4) out.add(pts)
             }
         }
-        if (cur.size >= 2) out.add(cur)
         return out
     }
 
-    private fun simplify(src: List<Pair<Double, Double>>, eps: Double): List<Pair<Double, Double>> {
-        if (src.size < 3) return src
-        val keep = BooleanArray(src.size)
+    /** 超过 255 点的折线拆成首尾相接的几段；返回写入的点数。 */
+    private fun emitShape(buf: ByteArrayOutputStream, cls: Int, pts: IntArray, h: Int = 0): Int {
+        val total = pts.size / 2
+        var start = 0
+        var written = 0
+        while (start < total - 1) {
+            val n = minOf(255, total - start)
+            if (cls == OsmStore.CLS_BUILDING && h > 0) {
+                buf.write(CLS_BUILDING_H)
+                buf.write(h)
+            } else {
+                buf.write(cls)
+            }
+            buf.write(n)
+            var px = 0
+            var py = 0
+            for (k in start until start + n) {
+                val x = pts[k * 2]
+                val y = pts[k * 2 + 1]
+                zz(buf, x - px)
+                zz(buf, y - py)
+                px = x
+                py = y
+            }
+            written += n
+            if (start + n >= total) break
+            start += n - 1
+        }
+        return written
+    }
+
+    private fun zz(buf: ByteArrayOutputStream, v: Int) {
+        var u = (v shl 1) xor (v shr 31)
+        while (u and 0x7f.inv() != 0) {
+            buf.write((u and 0x7f) or 0x80)
+            u = u ushr 7
+        }
+        buf.write(u)
+    }
+
+    private fun name(buf: ByteArrayOutputStream, text: String) {
+        val raw = text.toByteArray(Charsets.UTF_8)
+        val len = Proto.utf8Fit(raw, NAME_BYTES)
+        buf.write(len)
+        buf.write(raw, 0, len)
+    }
+
+    private fun isArea(cls: Int) = cls == OsmStore.CLS_BUILDING || cls == OsmStore.CLS_PARK ||
+        cls == OsmStore.CLS_WATER || cls == OsmStore.CLS_BLOCK
+
+    private fun epsOf(cls: Int) = when (cls) {
+        OsmStore.CLS_HIGHWAY, OsmStore.CLS_MAJOR -> 2.5
+        OsmStore.CLS_STREET, OsmStore.CLS_CYCLE -> 3.0
+        OsmStore.CLS_MINOR, OsmStore.CLS_PATH -> 3.5
+        OsmStore.CLS_RAIL, OsmStore.CLS_STREAM -> 4.0
+        OsmStore.CLS_BUILDING -> 1.5
+        OsmStore.CLS_BLOCK -> 5.0
+        else -> 3.0
+    }
+
+    /** 越小越先装进预算：主干道远处也要，建筑只要近处的。 */
+    private fun weight(cls: Int) = when (cls) {
+        OsmStore.CLS_HIGHWAY -> 0.35
+        OsmStore.CLS_MAJOR -> 0.45
+        OsmStore.CLS_STREET -> 0.75
+        OsmStore.CLS_WATER -> 0.8
+        OsmStore.CLS_CYCLE -> 0.9
+        OsmStore.CLS_PARK -> 1.0
+        OsmStore.CLS_STREAM -> 1.1
+        OsmStore.CLS_MINOR -> 1.25
+        OsmStore.CLS_RAIL -> 1.3
+        OsmStore.CLS_PATH -> 1.5
+        OsmStore.CLS_BLOCK -> 1.6
+        else -> 2.2
+    }
+
+    private fun inside(e: Double, n: Double, half: Double) = e >= -half && e <= half && n >= -half && n <= half
+
+    private fun hyp(a: Double, b: Double) = sqrt(a * a + b * b)
+
+    private fun distTo(es: DoubleArray, ns: DoubleArray, e: Double, n: Double, from: Int = 0, to: Int = es.size): Double {
+        var best = Double.MAX_VALUE
+        for (i in from until to) {
+            val dx = es[i] - e
+            val dy = ns[i] - n
+            val d = dx * dx + dy * dy
+            if (d < best) best = d
+        }
+        return sqrt(best) + 1.0
+    }
+
+    private fun quantize(src: List<Int>): IntArray = src.toIntArray()
+
+    /** Douglas-Peucker 后取整成米，去掉重复点；返回 x,y 交错。 */
+    private fun simplify(es: DoubleArray, ns: DoubleArray, from: Int, to: Int, eps: Double): List<Int> {
+        val n = to - from
+        if (n < 2) return emptyList()
+        val keep = BooleanArray(n)
         keep[0] = true
-        keep[src.lastIndex] = true
+        keep[n - 1] = true
         val limit = eps * eps
-        fun mark(a: Int, b: Int) {
-            if (b <= a + 1) return
-            val ax = src[a].first
-            val ay = src[a].second
-            val dx = src[b].first - ax
-            val dy = src[b].second - ay
+        val stack = ArrayDeque<Long>()
+        stack.addLast(0L shl 32 or (n - 1).toLong())
+        while (stack.isNotEmpty()) {
+            val top = stack.removeLast()
+            val a = (top shr 32).toInt()
+            val b = top.toInt()
+            if (b <= a + 1) continue
+            val ax = es[from + a]
+            val ay = ns[from + a]
+            val dx = es[from + b] - ax
+            val dy = ns[from + b] - ay
             val len2 = dx * dx + dy * dy
             var max = 0.0
             var idx = a
             for (i in a + 1 until b) {
-                val px = src[i].first
-                val py = src[i].second
-                val dist = if (len2 < 1e-6) {
-                    val ex = px - ax
-                    val ey = py - ay
-                    ex * ex + ey * ey
+                val px = es[from + i] - ax
+                val py = ns[from + i] - ay
+                val d = if (len2 < 1e-6) {
+                    px * px + py * py
                 } else {
-                    val t = ((px - ax) * dx + (py - ay) * dy) / len2
-                    val cx = ax + dx * t
-                    val cy = ay + dy * t
-                    val ex = px - cx
-                    val ey = py - cy
-                    ex * ex + ey * ey
+                    val t = ((px * dx + py * dy) / len2).coerceIn(0.0, 1.0)
+                    val qx = px - dx * t
+                    val qy = py - dy * t
+                    qx * qx + qy * qy
                 }
-                if (dist > max) {
-                    max = dist
+                if (d > max) {
+                    max = d
                     idx = i
                 }
             }
             if (max > limit) {
                 keep[idx] = true
-                mark(a, idx)
-                mark(idx, b)
+                stack.addLast(a.toLong() shl 32 or idx.toLong())
+                stack.addLast(idx.toLong() shl 32 or b.toLong())
             }
         }
-        mark(0, src.lastIndex)
-        return src.filterIndexed { i, _ -> keep[i] }
-    }
-
-    private fun decimate(src: List<Pair<Int, Int>>, max: Int): List<Pair<Int, Int>> {
-        if (src.size <= max) return src
-        val out = ArrayList<Pair<Int, Int>>(max)
-        val step = (src.size - 1).toDouble() / (max - 1)
-        for (i in 0 until max) {
-            val p = src[(i * step).roundToInt().coerceIn(0, src.lastIndex)]
-            if (out.lastOrNull() != p) out.add(p)
+        val out = ArrayList<Int>(n * 2)
+        var lx = Int.MIN_VALUE
+        var ly = Int.MIN_VALUE
+        for (i in 0 until n) {
+            if (!keep[i]) continue
+            val x = es[from + i].roundToInt().coerceIn(-32000, 32000)
+            val y = ns[from + i].roundToInt().coerceIn(-32000, 32000)
+            if (x == lx && y == ly) continue
+            out.add(x)
+            out.add(y)
+            lx = x
+            ly = y
         }
         return out
     }
-
-    private fun quantize(src: List<Pair<Double, Double>>): List<Pair<Int, Int>> {
-        val out = ArrayList<Pair<Int, Int>>(src.size)
-        for ((e, n) in src) {
-            val ee = e.roundToInt()
-            val nn = n.roundToInt()
-            if (ee !in -30000..30000 || nn !in -30000..30000) continue
-            val p = ee to nn
-            if (out.lastOrNull() != p) out.add(p)
-        }
-        return out
-    }
-
-    private fun utf8Cut(text: String, maxBytes: Int): ByteArray {
-        val raw = text.toByteArray(Charsets.UTF_8)
-        var end = minOf(raw.size, maxBytes)
-        while (end > 0 && (raw[end - 1].toInt() and 0xC0) == 0x80) end--
-        if (end == 0) return ByteArray(0)
-        val lead = raw[end - 1].toInt() and 0xFF
-        val seq = when {
-            lead and 0x80 == 0 -> 1
-            lead and 0xE0 == 0xC0 -> 2
-            lead and 0xF0 == 0xE0 -> 3
-            lead and 0xF8 == 0xF0 -> 4
-            else -> 1
-        }
-        if (end - 1 + seq > maxBytes) end -= 1
-        return if (end <= 0) ByteArray(0) else raw.copyOf(end)
-    }
-
-    private fun clsOf(highway: String) = when (highway) {
-        "motorway", "motorway_link", "trunk", "trunk_link", "primary", "primary_link" -> CLS_MAJOR
-        "secondary", "secondary_link", "tertiary", "tertiary_link",
-        "unclassified", "residential", "living_street", "road" -> CLS_STREET
-        else -> CLS_MINOR
-    }
-
-    private fun putI16(buf: java.io.ByteArrayOutputStream, v: Int) {
-        buf.write(v and 0xff)
-        buf.write(v ushr 8 and 0xff)
-    }
-
-    private fun post(endpoint: String, query: String): String {
-        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 5000
-            readTimeout = 14000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-            setRequestProperty("User-Agent", "BikeHud/1.2 bicycle-nav")
-            setRequestProperty("Accept", "application/json")
-        }
-        try {
-            val body = "data=" + URLEncoder.encode(query, "UTF-8")
-            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream.bufferedReader().use { it.readText() }
-            if (code !in 200..299 || !text.trimStart().startsWith("{")) {
-                throw IllegalStateException("路网服务暂时不可用")
-            }
-            if (text.length > 3_000_000) throw IllegalStateException("这一带路网太大")
-            return text
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private const val CLS_MINOR = 0
-    private const val CLS_STREET = 1
-    private const val CLS_MAJOR = 2
-    private const val CLS_ROUTE = 3
-    private const val CLS_BUILDING = 10
-    private const val CLS_PARK = 11
-    private const val CLS_WATER = 12
-    private const val CLS_BLOCK = 13
-    private const val CLS_STREAM = 15
-    private const val CLS_LABEL = 20
-    // 21 红绿灯 22 摄像头 23 测速/限速 24 地铁 25 超市 —— 与固件 CLS_ICON_* 一致
-
-    private val HIGHWAYS = setOf(
-        "motorway", "motorway_link", "trunk", "trunk_link",
-        "primary", "primary_link", "secondary", "secondary_link",
-        "tertiary", "tertiary_link", "unclassified", "residential",
-        "living_street", "service", "cycleway", "path", "footway",
-        "pedestrian", "track", "road"
-    )
-
-    private val GREEN = setOf("park", "garden", "pitch", "playground", "grass", "forest", "meadow", "recreation_ground")
-
-    private val ENDPOINTS = listOf(
-        "https://overpass.kumi.systems/api/interpreter",
-        "https://overpass-api.de/api/interpreter",
-        "https://overpass.openstreetmap.fr/api/interpreter",
-        "https://overpass.nchc.org.tw/api/interpreter"
-    )
 }

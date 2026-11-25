@@ -10,6 +10,7 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
@@ -22,7 +23,55 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.Calendar
+import java.util.concurrent.CopyOnWriteArraySet
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
+
+/** 给界面看的实时状态，服务写、界面读。 */
+object NavState {
+    @Volatile var bleText = "蓝牙未连接"
+    @Volatile var navText = ""
+    @Volatile var connected = false
+    @Volatile var battery = -1
+    @Volatile var charging = false
+    @Volatile var firmware = ""
+    @Volatile var boardFrames = 0
+    @Volatile var mapPct = -1
+    @Volatile var dlPct = -1
+    @Volatile var dlText = ""
+    @Volatile var mapText = ""
+    @Volatile var tilesText = ""
+    @Volatile var speed = 0.0
+    @Volatile var hasRoute = false
+    @Volatile var maneuver = 0
+    @Volatile var distTurn = 0
+    @Volatile var road = ""
+    @Volatile var remain = 0
+    @Volatile var etaMin = 0
+    @Volatile var lightDist = -1
+    @Volatile var lightsLeft = 0
+    @Volatile var limit = 0
+    @Volatile var camDist = -1
+    @Volatile var settingsSeq = 0
+
+    private val listeners = CopyOnWriteArraySet<() -> Unit>()
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var queued = false
+
+    fun listen(l: () -> Unit) = listeners.add(l)
+    fun unlisten(l: () -> Unit) = listeners.remove(l)
+
+    fun changed() {
+        if (queued) return
+        queued = true
+        main.postDelayed({
+            queued = false
+            listeners.forEach { it() }
+        }, 60)
+    }
+}
 
 class NavService : Service() {
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -30,6 +79,7 @@ class NavService : Service() {
     private var loop: Job? = null
     private var mapJob: Job? = null
     private var routeJob: Job? = null
+    private var featureJob: Job? = null
     private var wake: PowerManager.WakeLock? = null
     private var listening = false
 
@@ -38,25 +88,41 @@ class NavService : Service() {
     @Volatile private var speedKmh = 0.0
     @Volatile private var bearing = 0.0
     @Volatile private var route: RideRoute? = null
+    @Volatile private var features: RouteFeatures? = null
+    @Volatile private var driveError = ""
     @Volatile private var routeEpoch = 0
     @Volatile private var simAlong = 0.0
     @Volatile private var simPoint: LatLng? = null
+    @Volatile private var riderAlong = 0.0
     private var simPosted = -1
-    private var mapEpoch = -1
-    private var mapLat = 0.0
-    private var mapLng = 0.0
-    private var mapAt = 0L
-    private var mapRetryAt = 0L
     private var replanAt = 0L
     private var prevLoc: Location? = null
+
+    private var frameId = (SystemClock.elapsedRealtime() and 0x7fff).toInt()
+    private var mapEpoch = -1
+    private var mapCenter: LatLng? = null
+    private var mapAt = 0L
+    private var mapRetryAt = 0L
+    private var mapReady = -1
+    @Volatile private var mapForce = true
+    private var mapFails = 0
+    private var prefetchAt = 0L
+    private var prefetchEpoch = -1
+    private var featureAt = 0L
+    private var uiAt = 0L
+    private var nightAt = 0L
+    private var night = false
+    @Volatile private var dlPct = 0xFF
+    private var tripTotal = 0.0
+    private var lastPm = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        DevLog.enabled = Prefs.devMode(this)
-        DevLog.i("Nav", "NavService onCreate")
-        ble = BleLink(applicationContext, ::postBle)
+        running = true
+        OsmStore.init(applicationContext)
+        ble = BleLink(applicationContext, ::postBle, ::onNotify, ::onReady)
         startInForeground("准备导航")
         val pm = getSystemService(PowerManager::class.java)
         wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bikehud:nav").apply { acquire() }
@@ -71,7 +137,16 @@ class NavService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_CONNECT -> connect()
+            ACTION_CONNECT -> {
+                connect()
+                listenLocation()
+            }
+            ACTION_SET -> {
+                val key = intent.getIntExtra(EXTRA_KEY, 0)
+                val value = intent.getIntExtra(EXTRA_VALUE, 0)
+                if (key > 0) pushSetting(key, value)
+            }
+            ACTION_REFRESH -> mapForce = true
             ACTION_NAV, ACTION_SIM -> {
                 destText = intent.getStringExtra(EXTRA_DEST)?.trim().orEmpty()
                 val name = intent.getStringExtra(EXTRA_NAME)?.trim().orEmpty()
@@ -80,6 +155,9 @@ class NavService : Service() {
                 simPoint = null
                 simPosted = -1
                 route = null
+                features = null
+                tripTotal = 0.0
+                lastPm = 0
                 routeEpoch++
                 connect()
                 listenLocation()
@@ -95,12 +173,19 @@ class NavService : Service() {
     }
 
     override fun onDestroy() {
+        running = false
         loop?.cancel()
         mapJob?.cancel()
         routeJob?.cancel()
+        featureJob?.cancel()
         ble.disconnect()
         simulating = false
         simPoint = null
+        NavState.connected = false
+        NavState.bleText = "蓝牙已断开"
+        NavState.hasRoute = false
+        NavState.mapPct = -1
+        NavState.changed()
         if (listening) {
             val lm = getSystemService(LocationManager::class.java)
             lm.removeUpdates(locationListener)
@@ -120,29 +205,92 @@ class NavService : Service() {
         }
     }
 
+    private fun onReady() {
+        NavState.connected = true
+        mapForce = true
+        mapFails = 0
+        ble.safeMode = false
+        scope.launch {
+            try {
+                val dirty = Prefs.boardDirty(this@NavService)
+                if (dirty.isNotEmpty()) {
+                    ble.write(Proto.settings(dirty), true)
+                    Prefs.clearBoardDirty(this@NavService)
+                }
+                ble.write(Proto.askSettings(), true)
+            } catch (_: Exception) {
+            }
+        }
+        NavState.changed()
+    }
+
+    private fun pushSetting(key: Int, value: Int) {
+        val v = Board.clamp(key, value)
+        Prefs.setBoard(this, key, v, true)
+        if (!ble.ready.get()) return
+        scope.launch {
+            try {
+                ble.write(Proto.settings(mapOf(key to v)), true)
+                Prefs.setBoard(this@NavService, key, v, false)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun onNotify(data: ByteArray) {
+        when (data[0].toInt() and 0xff) {
+            0x81 -> {
+                val count = if (data.size > 1) data[1].toInt() and 0xff else 0
+                val dirty = Prefs.boardDirty(this).keys
+                for (i in 0 until count) {
+                    val at = 2 + i * 2
+                    if (at + 1 >= data.size) break
+                    val k = data[at].toInt() and 0xff
+                    val v = data[at + 1].toInt() and 0xff
+                    if (k in Board.KEYS && k !in dirty) Prefs.setBoard(this, k, v, false)
+                }
+                NavState.settingsSeq++
+                NavState.changed()
+                UiTheme.applyLater(this)
+            }
+            0x82 -> if (data.size >= 7) {
+                val b = data[1].toInt() and 0xff
+                NavState.battery = if (b == 0xff) -1 else b
+                NavState.charging = data[2].toInt() != 0
+                NavState.firmware = "${data[3].toInt() and 0xff}.${data[4].toInt() and 0xff}"
+                NavState.boardFrames = (data[5].toInt() and 0xff) or ((data[6].toInt() and 0xff) shl 8)
+                NavState.changed()
+            }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun listenLocation() {
         if (listening) return
         val lm = getSystemService(LocationManager::class.java)
-        if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 500L, 0f, locationListener, Looper.getMainLooper())
+        try {
+            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 500L, 0f, locationListener, Looper.getMainLooper())
+            }
+            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 2000L, 0f, locationListener, Looper.getMainLooper())
+            }
+            val seeded = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+                .mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }
+                .filter { it.latitude != 0.0 || it.longitude != 0.0 }
+                .minByOrNull { if (it.hasAccuracy()) it.accuracy else 10000f }
+            if (seeded != null) locationListener.onLocationChanged(seeded)
+            listening = true
+        } catch (e: SecurityException) {
+            post("没有定位权限")
         }
-        if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-            lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 2000L, 0f, locationListener, Looper.getMainLooper())
-        }
-        val seeded = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
-            .mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }
-            .filter { it.latitude != 0.0 || it.longitude != 0.0 }
-            .minByOrNull { if (it.hasAccuracy()) it.accuracy else 10000f }
-        if (seeded != null) locationListener.onLocationChanged(seeded)
-        listening = true
     }
 
     private val locationListener = LocationListener { loc ->
         if (loc.latitude == 0.0 && loc.longitude == 0.0) return@LocationListener
         val prev = prevLoc
         if (prev != null && loc.provider != LocationManager.GPS_PROVIDER && prev.provider == LocationManager.GPS_PROVIDER) {
-            val age = android.os.SystemClock.elapsedRealtimeNanos() - prev.elapsedRealtimeNanos
+            val age = SystemClock.elapsedRealtimeNanos() - prev.elapsedRealtimeNanos
             if (age in 0..20_000_000_000L) return@LocationListener
         }
         if (loc.hasSpeed() && loc.speed >= 0f && loc.provider == LocationManager.GPS_PROVIDER) {
@@ -170,7 +318,6 @@ class NavService : Service() {
                 try {
                     tick()
                 } catch (e: Exception) {
-                    DevLog.e("Nav", "tick异常", e)
                     post(e.message ?: "导航中断")
                 }
                 delay(250)
@@ -186,16 +333,31 @@ class NavService : Service() {
             maybeRoute(loc)
         }
         val here = simPoint ?: loc?.let { gcj(it) } ?: return
-        if (ble.ready.get()) {
-            try {
-                sendNav(here, loc)
-            } catch (e: Exception) {
-                DevLog.e("Nav", "sendNav失败: ${e.message}")
-            }
-        } else if (SystemClock.elapsedRealtime() % 4000L < 300L) {
-            DevLog.d("Nav", "tick: BLE未就绪 mtu=${ble.mtu}")
+        val now = SystemClock.elapsedRealtime()
+        if (now - nightAt > 60000) {
+            nightAt = now
+            night = Sun.isNight(here.lat, here.lng)
+            UiTheme.remember(this, here.lat, here.lng)
+            UiTheme.applyLater(this)
         }
-        maybeMap(here)
+        val ride = route
+        val progress = ride?.progress(here.lng, here.lat)
+        riderAlong = progress?.along ?: 0.0
+        if (ble.ready.get() && ble.mtu >= Proto.NAV_LEN + 3) {
+            try {
+                sendNav(here, loc, ride, progress)
+            } catch (_: Exception) {
+            }
+        }
+        maybeFeatures(now)
+        maybePrefetch(now, here)
+        updateDownload(here)
+        maybeMap(now, here)
+        if (now - uiAt > 1000) {
+            uiAt = now
+            NavState.tilesText = tilesLine()
+            NavState.changed()
+        }
     }
 
     private fun advanceSim() {
@@ -213,7 +375,7 @@ class NavService : Service() {
             simPosted = pct / 5
             post(if (pct >= 100) "模拟完成，已到达终点" else "模拟全程 $pct%")
         }
-        val main = android.os.Handler(Looper.getMainLooper())
+        val main = Handler(Looper.getMainLooper())
         main.post { simListener?.invoke(point, speedKmh) }
     }
 
@@ -242,17 +404,27 @@ class NavService : Service() {
                     post("请先填写 Web 服务 Key")
                     return@launch
                 }
-                post("正在向高德规划路线")
+                post(if (current == null) "正在向高德规划路线" else "偏离路线，正在重新规划")
                 val target = parsePoint(dest) ?: Amap.geocode(key, dest)
                 val built = Amap.bicycle(key, here, target)
+                val feats = RouteFeatures(built)
                 route = built
+                features = feats
                 routeEpoch++
                 if (simulating) simAlong = 0.0
                 replanAt = SystemClock.elapsedRealtime()
                 val km = built.distanceM / 1000.0
                 post("路线 ${"%.1f".format(km)} km")
-                val main = android.os.Handler(Looper.getMainLooper())
+                featureAt = 0L
+                val main = Handler(Looper.getMainLooper())
                 main.post { routeListener?.invoke(built) }
+                try {
+                    feats.setDrive(Amap.driveSteps(key, built))
+                    driveError = ""
+                } catch (e: Exception) {
+                    driveError = e.message ?: "驾车路线失败"
+                }
+                featureAt = 0L
             } catch (e: Exception) {
                 replanAt = SystemClock.elapsedRealtime()
                 post(e.message ?: "规划失败")
@@ -269,9 +441,7 @@ class NavService : Service() {
         return LatLng(lng, lat)
     }
 
-    private fun sendNav(here: LatLng, loc: Location?) {
-        val ride = route
-        val progress = ride?.progress(here.lng, here.lat)
+    private fun sendNav(here: LatLng, loc: Location?, ride: RideRoute?, progress: Progress?) {
         val remain = progress?.remain ?: 0.0
         val speed = if (simulating) speedKmh else if (loc != null && loc.hasSpeed() && loc.speed > 1.2f) loc.speed * 3.6 else speedKmh
         val eta = when {
@@ -280,169 +450,264 @@ class NavService : Service() {
             ride.distanceM > 1 -> (ride.durationSec * (remain / ride.distanceM) / 60.0).roundToInt()
             else -> 0
         }
-        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
-        val maneuver = progress?.maneuver ?: 1
-        val packet = Proto.nav(
+        val feats = features
+        val along = progress?.along ?: 0.0
+        val light = feats?.lightAhead(along)
+        val cam = feats?.cameraAhead(along)
+        val limit = feats?.limitAt(along) ?: 0
+        var flags = 0
+        if (night) flags = flags or Proto.FLAG_NIGHT
+        if (simulating) flags = flags or Proto.FLAG_SIM
+        if (ride != null) flags = flags or Proto.FLAG_ROUTE
+        if (progress != null && progress.offRouteM > 45) flags = flags or Proto.FLAG_OFFROUTE
+        if (ride != null && routeJob?.isActive == true) flags = flags or Proto.FLAG_REROUTE
+        val cal = Calendar.getInstance()
+        val nav = Proto.Nav(
             speedX10 = (speedKmh * 10).roundToInt().coerceIn(0, 3000),
             bearingX10 = (bearing * 10).roundToInt().coerceIn(0, 3599),
             distTurnM = (progress?.distTurn ?: 0.0).roundToInt().coerceAtLeast(0),
             remainM = remain.roundToInt().coerceAtLeast(0),
             etaMin = eta.coerceAtLeast(0),
-            maneuver = maneuver,
+            maneuver = if (ride == null) 0 else progress?.maneuver ?: 1,
             latE7 = Geo.e7(here.lat),
             lngE7 = Geo.e7(here.lng),
-            localHour = hour,
-            name = progress?.name ?: ""
+            name = progress?.name ?: "",
+            speedLimit = limit,
+            flags = flags,
+            lightDist = light?.first?.roundToInt()?.coerceAtMost(65000) ?: Proto.NONE16,
+            lightsLeft = light?.second ?: 0,
+            camDist = cam?.roundToInt()?.coerceAtMost(65000) ?: Proto.NONE16,
+            progressPm = tripProgress(ride, remain),
+            clockMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE),
+            nextManeuver = progress?.nextManeuver ?: 0,
+            dlPct = dlPct
         )
-        ble.write(packet, false)
-        if (SystemClock.elapsedRealtime() % 5000L < 300L) {
-            DevLog.d(
-                "Nav",
-                "nav包 mtu=${ble.mtu} spd=${"%.1f".format(speedKmh)} m=$maneuver remain=${remain.toInt()} name=${progress?.name ?: "-"}"
-            )
-        }
+        ble.write(Proto.nav(nav), false)
+        NavState.speed = speedKmh
+        NavState.hasRoute = ride != null
+        NavState.maneuver = nav.maneuver
+        NavState.distTurn = nav.distTurnM
+        NavState.road = nav.name
+        NavState.remain = nav.remainM
+        NavState.etaMin = nav.etaMin
+        NavState.lightDist = if (light != null) nav.lightDist else -1
+        NavState.lightsLeft = nav.lightsLeft
+        NavState.limit = limit
+        NavState.camDist = if (cam != null) nav.camDist else -1
     }
 
-    private fun maybeMap(here: LatLng) {
-        if (!ble.ready.get() || mapJob?.isActive == true) return
-        val now = SystemClock.elapsedRealtime()
-        val epochChanged = routeEpoch != mapEpoch
-        if (!epochChanged && now < mapRetryAt) return
-        val moved = if (mapAt == 0L) Double.MAX_VALUE else Geo.haversine(here.lng, here.lat, mapLng, mapLat)
-        /* 屏半宽约 180m@1x；提前换图避免箭头开到空白。模拟更快更勤 */
-        val rebuildM = if (simulating) 150.0 else 220.0
-        val due = mapAt == 0L || epochChanged || moved > rebuildM || now - mapAt > 90000L
-        if (!due || (mapAt != 0L && now - mapAt < 2500L && !epochChanged)) return
-        val epoch = routeEpoch
-        val ride = route
-        /* 模拟时把中心略向前，下载期间车也能还在图内 */
-        val center = if (simulating && ride != null) {
-            ride.pose((simAlong + 200.0).coerceAtMost(ride.distanceM)).first
-        } else {
-            here
-        }
-        mapJob = scope.launch {
-            try {
-                /* 仅首次无图时发路线占位，避免每次把底图冲成「只有粉线」 */
-                if (mapAt == 0L) {
-                    val quick = MapVec.buildRouteOnly(center, ride)
-                    if (quick.payload.isNotEmpty()) {
-                        sendMapPacket(center, quick, preferWifi = false)
-                        post("路线已发送，正在下载路网…")
-                    } else {
-                        post("正在下载周围地图…")
-                    }
-                } else {
-                    post("正在更新周围地图…")
-                }
-                val packet = MapVec.build(center, ride, Prefs.amapKey(this@NavService))
-                if (packet.payload.isEmpty()) {
-                    mapRetryAt = SystemClock.elapsedRealtime() + 12000L
-                    post("这一带还没有可画的道路")
-                    return@launch
-                }
-                if (!packet.basemap && mapAt != 0L && epoch == mapEpoch) {
-                    mapRetryAt = SystemClock.elapsedRealtime() + 12000L
-                    post("周边道路暂时没取到，先用上一幅路网")
-                    return@launch
-                }
-                /* 大包优先 WiFi SoftAP，失败再 BLE；导航小包仍走 BLE */
-                val viaWifi = sendMapPacket(center, packet, preferWifi = true)
-                if (!viaWifi && !ble.ready.get()) {
-                    mapRetryAt = SystemClock.elapsedRealtime() + 8000L
-                    post("地图发送失败")
-                    return@launch
-                }
-                mapLat = center.lat
-                mapLng = center.lng
-                mapAt = SystemClock.elapsedRealtime()
-                mapRetryAt = 0L
-                mapEpoch = epoch
-                val sizeText = if (packet.payload.size >= 1024) "${packet.payload.size / 1024}KB" else "${packet.payload.size}字节"
-                if (packet.basemap) {
-                    post("地图已更新 $sizeText")
-                } else {
-                    post("周边地图暂时没取到，先画出路线")
-                }
-            } catch (e: Exception) {
-                DevLog.e("Map", "更新失败", e)
-                mapRetryAt = SystemClock.elapsedRealtime() + 8000L
-                post(e.message ?: "路网发送失败")
-            }
-        }
+    /**
+     * 全程进度按整趟行程算：重新规划后不归零，也不回退小抖动。
+     */
+    private fun tripProgress(ride: RideRoute?, remain: Double): Int {
+        if (ride == null || ride.distanceM <= 1) return Proto.NONE16
+        if (tripTotal <= 0.0) tripTotal = ride.distanceM
+        if (remain > tripTotal) tripTotal = remain
+        var pm = ((tripTotal - remain) / tripTotal * 1000).roundToInt().coerceIn(0, 1000)
+        if (pm < lastPm && lastPm - pm < 40) pm = lastPm
+        lastPm = pm
+        return pm
     }
 
-    /** @return true 表示走了 WiFi；false 表示走了 BLE 或失败 */
-    private fun sendMapPacket(center: LatLng, packet: MapVec.Packet, preferWifi: Boolean): Boolean {
-        if (preferWifi && ble.ready.get()) {
-            if (!WifiMap.isPhoneWifiOn(this)) {
-                post("手机WiFi已关闭，改用蓝牙发图")
-                DevLog.w("Map", "手机WiFi关闭，跳过 SoftAP")
-            } else {
-                try {
-                    post("正在开码表热点发图…")
-                    DevLog.i("Map", "BLE开 SoftAP…")
-                    ble.write(Proto.wifiOn(), false)
-                    Thread.sleep(1800)
-                    if (WifiMap.send(this, center, packet.payload)) {
-                        DevLog.i("Map", "WiFi发图 ${packet.payload.size}B")
-                        try {
-                            if (ble.ready.get()) ble.write(Proto.wifiOff(), false)
-                        } catch (_: Exception) {
-                        }
-                        Thread.sleep(500)
-                        return true
-                    }
-                    val tip = WifiMap.lastError ?: "WiFi发图失败"
-                    post("$tip，改用蓝牙")
-                    DevLog.w("Map", "WiFi发图失败，回退 BLE: $tip")
-                } catch (e: Exception) {
-                    post("WiFi发图异常，改用蓝牙")
-                    DevLog.w("Map", "WiFi路径异常: ${e.message}")
-                } finally {
-                    try {
-                        if (ble.ready.get()) ble.write(Proto.wifiOff(), false)
-                    } catch (_: Exception) {
-                    }
-                    Thread.sleep(600)
-                }
-            }
-        }
-        if (!ble.ready.get()) {
-            post("蓝牙已断开，正在重连…")
-            DevLog.w("Map", "SoftAP后BLE断开，重连后再发图")
-            if (!ble.reconnect(15000L)) {
-                DevLog.e("Map", "BLE重连失败，无法发图 ${packet.payload.size}B")
-                post("蓝牙重连失败，地图发送失败")
-                return false
-            }
-            /* 重连后补发关热点，避免 SoftAP 继续占射频 */
+    private fun maybeFeatures(now: Long) {
+        val feats = features ?: return
+        if (featureJob?.isActive == true) return
+        val ver = OsmStore.version.get()
+        if (feats.builtVersion == ver) return
+        if (now - featureAt < 3000) return
+        featureAt = now
+        featureJob = scope.launch {
             try {
-                ble.write(Proto.wifiOff(), false)
-                Thread.sleep(500)
+                feats.rebuild(ver)
             } catch (_: Exception) {
             }
         }
-        if (!ble.ready.get()) {
-            DevLog.e("Map", "BLE未就绪，无法发图 ${packet.payload.size}B")
-            post("蓝牙未就绪，地图发送失败")
-            return false
+    }
+
+    /** 沿路线往前 6 公里的瓦片提前下载；新路线立刻触发。 */
+    private fun maybePrefetch(now: Long, here: LatLng) {
+        val ride = route
+        val amapKey = if (Prefs.amapPoi(this)) Prefs.amapKey(this) else ""
+        if (ride == null) {
+            if (now - prefetchAt > 20000) {
+                prefetchAt = now
+                OsmStore.ensure(OsmStore.keysFor(here, 1800.0), amapKey)
+            }
+            return
         }
-        DevLog.i("Map", "BLE发图 ${packet.payload.size}B ways=${packet.ways} mtu=${ble.mtu}")
-        ble.write(
-            Proto.roads(Geo.e7(center.lat), Geo.e7(center.lng), packet.payload.size, packet.ways, packet.points),
-            true
+        if (prefetchEpoch == routeEpoch && now - prefetchAt < 20000) return
+        prefetchEpoch = routeEpoch
+        prefetchAt = now
+        val keys = LinkedHashSet<Long>()
+        keys.addAll(OsmStore.keysFor(here, 1800.0))
+        val end = minOf(ride.distanceM, riderAlong + 6000.0)
+        var d = riderAlong
+        while (d <= end) {
+            keys.addAll(OsmStore.keysFor(ride.pose(d).first, 500.0))
+            d += 400.0
+        }
+        keys.addAll(OsmStore.keysFor(ride.points.last(), 900.0))
+        OsmStore.ensure(keys.toList(), amapKey)
+    }
+
+    private fun frameCenter(here: LatLng): LatLng {
+        val ride = route
+        if (ride != null) return ride.pose((riderAlong + 250.0).coerceAtMost(ride.distanceM)).first
+        if (speedKmh < 6) return here
+        val rad = Math.toRadians(bearing)
+        val dn = cos(rad) * 200.0
+        val de = sin(rad) * 200.0
+        return LatLng(
+            here.lng + de / (111320.0 * cos(Math.toRadians(here.lat))),
+            here.lat + dn / 110540.0
         )
-        val chunk = (ble.mtu - 3 - 5).coerceIn(20, 236)
-        var offset = 0
-        val bytes = packet.payload
-        while (offset < bytes.size) {
-            val n = minOf(chunk, bytes.size - offset)
-            ble.write(Proto.chunk(offset, bytes.size, bytes.copyOfRange(offset, offset + n)), true)
-            offset += n
+    }
+
+    /** 当前地图范围里的瓦片下载进度，手机界面和码表都显示。 */
+    private fun updateDownload(here: LatLng) {
+        val center = frameCenter(here)
+        val keys = OsmStore.keysFor(center, MapVec.Options(emptySet(), false).halfM + 80)
+        val amapKey = if (Prefs.amapPoi(this)) Prefs.amapKey(this) else ""
+        OsmStore.ensure(keys, amapKey)
+        var have = 0
+        var need = 0
+        for (k in keys) {
+            need++
+            if (OsmStore.has(k)) have++
+            if (amapKey.isNotBlank()) {
+                need++
+                if (OsmStore.amap(k) != null) have++
+            }
         }
-        DevLog.i("Map", "BLE发图完成")
-        return false
+        val busy = OsmStore.pending() > 0
+        if (have >= need || !busy) {
+            dlPct = 0xFF
+            NavState.dlPct = -1
+            NavState.dlText = if (have < need) "部分地图下载失败，稍后重试" else ""
+        } else {
+            val pct = have * 100 / need.coerceAtLeast(1)
+            dlPct = pct
+            NavState.dlPct = pct
+            NavState.dlText = "下载周边地图 $have/$need"
+        }
+    }
+
+    private fun readyCount(keys: List<Long>): Int {
+        var n = 0
+        for (k in keys) {
+            if (OsmStore.has(k)) n += 2
+            if (OsmStore.amap(k) != null) n++
+        }
+        return n
+    }
+
+    private fun maybeMap(now: Long, here: LatLng) {
+        if (!ble.ready.get() || mapJob?.isActive == true) return
+        if (now < mapRetryAt) return
+        val center = frameCenter(here)
+        val opts = MapVec.Options(Prefs.poiMask(this), Prefs.buildings(this))
+        val keys = OsmStore.keysFor(center, opts.halfM + 80)
+        val amapKey = if (Prefs.amapPoi(this)) Prefs.amapKey(this) else ""
+        OsmStore.ensure(keys, amapKey)
+        val epochChanged = routeEpoch != mapEpoch
+        val last = mapCenter
+        val moved = if (last == null) Double.MAX_VALUE else Geo.haversine(center.lng, center.lat, last.lng, last.lat)
+        val ready = readyCount(keys)
+        val dirty = ready > mapReady && (dlPct == 0xFF || now - mapAt > 4000)
+        val due = mapForce || epochChanged || moved > 450.0 || dirty || now - mapAt > 300_000L
+        if (!due) return
+        mapForce = false
+        val epoch = routeEpoch
+        val ride = route
+        val feats = features
+        val along = riderAlong
+        val id = (++frameId) and 0xffff
+        mapJob = scope.launch {
+            try {
+                val t0 = SystemClock.elapsedRealtime()
+                val packet = MapVec.build(center, here, ride, feats, along, opts)
+                if (packet.raw.isEmpty()) {
+                    mapEpoch = epoch
+                    mapCenter = center
+                    mapAt = SystemClock.elapsedRealtime()
+                    mapReady = ready
+                    post("等待路网下载…")
+                    return@launch
+                }
+                val frame = Proto.frame(id, Geo.e7(center.lat), Geo.e7(center.lng), packet.raw)
+                val t1 = SystemClock.elapsedRealtime()
+                NavState.mapPct = 0
+                NavState.changed()
+                var status = ble.sendFrame(frame) { pct ->
+                    NavState.mapPct = pct
+                    NavState.changed()
+                }
+                if (status == 1 || status == 5) {
+                    ble.safeMode = true
+                    status = ble.sendFrame(frame) { pct ->
+                        NavState.mapPct = pct
+                        NavState.changed()
+                    }
+                }
+                val t2 = SystemClock.elapsedRealtime()
+                NavState.mapPct = -1
+                if (status == 0) {
+                    mapEpoch = epoch
+                    mapCenter = center
+                    mapAt = SystemClock.elapsedRealtime()
+                    mapReady = ready
+                    mapFails = 0
+                    val kb = frame.z.size / 1024.0
+                    val secs = (t2 - t1) / 1000.0
+                    NavState.mapText = "地图 %.1fKB · 传输 %.1fs · 道路 %d · 兴趣点 %d · 瓦片 %d/%d".format(
+                        kb, secs, packet.shapes, packet.pois, packet.tilesReady, packet.tilesTotal
+                    )
+                    post(if (packet.tilesReady == 0) "已发送路线，周边地图下载中" else "地图已更新（%.1fKB，%.1f 秒）".format(kb, (t2 - t0) / 1000.0))
+                } else {
+                    mapFails++
+                    mapRetryAt = SystemClock.elapsedRealtime() + if (status == 6) 1500L else 4000L
+                    mapForce = true
+                    post("地图发送失败（${frameError(status)}），稍后重试")
+                }
+            } catch (e: Exception) {
+                NavState.mapPct = -1
+                mapRetryAt = SystemClock.elapsedRealtime() + 5000L
+                mapForce = true
+                post(e.message ?: "地图发送失败")
+            }
+            NavState.changed()
+        }
+    }
+
+    private fun frameError(status: Int) = when (status) {
+        -1 -> "码表没回应"
+        1 -> "校验错误"
+        2 -> "解压失败"
+        3 -> "格式错误"
+        4 -> "太大"
+        5 -> "丢包"
+        6 -> "码表忙"
+        else -> "错误 $status"
+    }
+
+    private fun tilesLine(): String {
+        val err = OsmStore.lastError
+        val base = when {
+            NavState.dlText.isNotBlank() -> NavState.dlText
+            err.isNotBlank() -> "路网：$err"
+            else -> ""
+        }
+        val lines = arrayListOf(base)
+        features?.let { f ->
+            val total = f.drive.sumOf { it.lights }
+            lines.add(if (driveError.isNotBlank()) "红绿灯：$driveError" else "路线红绿灯 ${f.lights.size}（高德计 $total）")
+        }
+        if (Prefs.amapPoi(this) && Prefs.amapKey(this).isNotBlank()) {
+            val a = OsmStore.amapStats()
+            lines.add(if (a[0] == 0) "高德兴趣点：未取到" else "高德兴趣点 ${a[3]}")
+            if (OsmStore.amapError.isNotBlank()) lines.add("高德错误：${OsmStore.amapError}")
+        }
+        return lines.filter { it.isNotBlank() }.joinToString("\n")
     }
 
     private var bleLine = "蓝牙未连接"
@@ -450,19 +715,22 @@ class NavService : Service() {
 
     private fun postBle(text: String) {
         bleLine = text
+        NavState.bleText = text
+        NavState.connected = ble.ready.get()
+        if (!NavState.connected) NavState.battery = -1
         show()
     }
 
     private fun post(text: String) {
         navLine = text
+        NavState.navText = text
         show()
     }
 
     private fun show() {
         val text = listOf(bleLine, navLine).filter { it.isNotBlank() }.joinToString("\n")
         statusText = text
-        val main = android.os.Handler(Looper.getMainLooper())
-        main.post { listener?.invoke(text) }
+        NavState.changed()
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(1, notification(text.replace('\n', ' ')))
     }
@@ -497,14 +765,17 @@ class NavService : Service() {
         const val ACTION_NAV = "nav"
         const val ACTION_SIM = "sim"
         const val ACTION_STOP = "stop"
+        const val ACTION_SET = "set"
+        const val ACTION_REFRESH = "refresh"
         const val EXTRA_DEST = "dest"
         const val EXTRA_NAME = "name"
+        const val EXTRA_KEY = "key"
+        const val EXTRA_VALUE = "value"
         var routeListener: ((RideRoute) -> Unit)? = null
         var simListener: ((LatLng, Double) -> Unit)? = null
         @Volatile var simulating = false
-        @Volatile var simRate = 4.0
-        const val ZOOM = 16
+        @Volatile var simRate = 8.0
+        @Volatile var running = false
         @Volatile var statusText = "未启动"
-        var listener: ((String) -> Unit)? = null
     }
 }

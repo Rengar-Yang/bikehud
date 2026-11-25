@@ -11,10 +11,10 @@
 ```powershell
 cd D:\码表项目\navigation\firmware
 .\build.ps1
-idf.py -p COM9 -b 460800 flash
+.\build.ps1 -p COM9 -b 460800 build flash
 ```
 
-按住 BOOT 再烧，和之前一样。编译必须用上面的脚本，中文路径下要关掉 ccache。
+按住 BOOT 再烧。脚本会同步到 `D:\nav-firmware` 再编译，中文路径下编译器会崩溃。英文目录里开着 ccache，缓存放在 `D:\ccache`。第一次编译会把缓存填上，之后重复编译会快很多。
 
 ## 手机
 

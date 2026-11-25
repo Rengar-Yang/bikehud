@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 白天：白底蓝色强调。夜间配色在 values-night。 -->
+<resources>
+    <color name="bg">#F3F6FB</color>
+    <color name="card">#F7FFFFFF</color>
+    <color name="surface">#F5FFFFFF</color>
+    <color name="stroke">#1F1E3A5F</color>
+    <color name="cell">#EDF2F9</color>
+    <color name="text">#16202C</color>
+    <color name="text2">#4E5A6B</color>
+    <color name="muted">#8691A3</color>
+    <color name="accent">#2F7BFF</color>
+    <color name="primary_start">#2F7BFF</color>
+    <color name="primary_end">#4FB3FF</color>
+    <color name="on_primary">#FFFFFF</color>
+    <color name="track">#DCE4EF</color>
+    <color name="ghost">#EAF1FB</color>
+    <color name="ghost_stroke">#CCD9EB</color>
+    <color name="divider">#14000000</color>
+    <color name="section">#2F7BFF</color>
+    <color name="switch_thumb_off">#FFFFFF</color>
+    <color name="switch_track_off">#C9D3E0</color>
+    <color name="route">#2F7BFF</color>
+</resources>

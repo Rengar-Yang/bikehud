@@ -13,7 +13,7 @@
         android:id="@+id/tipName"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:textColor="#1F2329"
+        android:textColor="@color/text"
         android:textSize="15sp" />
 
     <TextView
@@ -21,6 +21,6 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="2dp"
-        android:textColor="#8A9099"
+        android:textColor="@color/muted"
         android:textSize="12sp" />
 </LinearLayout>

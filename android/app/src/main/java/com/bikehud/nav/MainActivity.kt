@@ -16,7 +16,6 @@ import android.os.Bundle
 import android.os.Looper
 import android.view.View
 import android.view.inputmethod.InputMethodManager
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -76,14 +75,20 @@ class MainActivity : AppCompatActivity() {
     private var activeRoute: RideRoute? = null
     private var listening = false
     private var mapState: Bundle? = null
+    private var bootMapKey = ""
 
     private val ask = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
         if (granted.values.all { it }) startLocation()
         else meta.text = "需要定位、蓝牙和通知权限"
     }
 
+    private var night = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        UiTheme.apply(this)
         super.onCreate(savedInstanceState)
+        night = UiTheme.night(this)
+        androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = !night
         mapState = savedInstanceState
         setContentView(R.layout.activity_main)
         search = findViewById(R.id.search)
@@ -96,14 +101,7 @@ class MainActivity : AppCompatActivity() {
         card = findViewById(R.id.card)
         status.text = NavService.statusText
         findViewById<View>(R.id.settings).setOnClickListener { showKeys() }
-        findViewById<View>(R.id.settings).setOnLongClickListener {
-            Prefs.setDevMode(this, true)
-            startActivity(Intent(this, DevLogActivity::class.java))
-            true
-        }
-        DevLog.enabled = Prefs.devMode(this)
-        if (DevLog.enabled) DevLog.i("UI", "MainActivity 启动，开发者模式开")
-        findViewById<View>(R.id.connect).setOnClickListener { connectBoard() }
+        findViewById<View>(R.id.chip).setOnClickListener { connectBoard() }
         findViewById<View>(R.id.start).setOnClickListener { startNav() }
         findViewById<View>(R.id.simulate).setOnClickListener { startSim() }
         findViewById<View>(R.id.stop).setOnClickListener { stopNav() }
@@ -150,6 +148,7 @@ class MainActivity : AppCompatActivity() {
         MapsInitializer.updatePrivacyShow(this, true, true)
         MapsInitializer.updatePrivacyAgree(this, true)
         val key = Prefs.mapKey(this)
+        bootMapKey = key
         if (key.isNotEmpty()) MapsInitializer.setApiKey(key)
         val holder = findViewById<FrameLayout>(R.id.mapHolder)
         val view = MapView(this)
@@ -162,6 +161,7 @@ class MainActivity : AppCompatActivity() {
         if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) view.onResume()
         val map = view.map
         aMap = map
+        map.mapType = if (night) AMap.MAP_TYPE_NIGHT else AMap.MAP_TYPE_NORMAL
         map.uiSettings.apply {
             isZoomControlsEnabled = false
             isCompassEnabled = false
@@ -333,7 +333,7 @@ class MainActivity : AppCompatActivity() {
         val existing = line
         if (existing == null) {
             line = map.addPolyline(
-                PolylineOptions().addAll(opts).width(14f).color(Color.parseColor("#FF2F6A"))
+                PolylineOptions().addAll(opts).width(14f).color(ContextCompat.getColor(this, R.color.route))
             )
         } else {
             existing.points = opts
@@ -480,31 +480,66 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showKeys() {
-        val view = layoutInflater.inflate(R.layout.dialog_keys, null)
-        val mapInput = view.findViewById<EditText>(R.id.mapKeyInput)
-        val webInput = view.findViewById<EditText>(R.id.webKeyInput)
-        val devMode = view.findViewById<CheckBox>(R.id.devMode)
-        mapInput.setText(Prefs.mapKey(this))
-        webInput.setText(Prefs.amapKey(this))
-        devMode.isChecked = Prefs.devMode(this)
-        view.findViewById<TextView>(R.id.openLogs).setOnClickListener {
-            Prefs.setDevMode(this, true)
-            devMode.isChecked = true
-            startActivity(Intent(this, DevLogActivity::class.java))
-        }
-        AlertDialog.Builder(this)
-            .setTitle("设置")
-            .setView(view)
-            .setPositiveButton("保存") { _, _ ->
-                val mapChanged = mapInput.text.toString().trim() != Prefs.mapKey(this)
-                Prefs.setMapKey(this, mapInput.text.toString())
-                Prefs.setAmapKey(this, webInput.text.toString())
-                Prefs.setDevMode(this, devMode.isChecked)
-                if (mapChanged) recreate()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        startActivity(Intent(this, SettingsActivity::class.java))
     }
+
+    private val stateListener: () -> Unit = { renderState() }
+
+    private fun renderState() {
+        val s = NavState
+        status.text = listOf(s.bleText, s.navText, s.tilesText).filter { it.isNotBlank() }.joinToString("\n")
+        val chipText = findViewById<TextView>(R.id.chipText)
+        val dot = findViewById<View>(R.id.chipDot)
+        chipText.text = when {
+            !s.connected -> if (NavService.running) "码表连接中…" else "点此连接码表"
+            s.battery >= 0 -> "码表 ${s.battery}%" + if (s.charging) " ⚡" else ""
+            else -> "码表已连接"
+        }
+        dot.backgroundTintList = android.content.res.ColorStateList.valueOf(
+            Color.parseColor(if (s.connected) "#3DDC84" else if (NavService.running) "#FFB020" else "#6B7280")
+        )
+        val bar = findViewById<android.widget.ProgressBar>(R.id.mapBar)
+        when {
+            s.mapPct >= 0 -> {
+                bar.visibility = View.VISIBLE
+                bar.progress = s.mapPct
+            }
+            s.dlPct >= 0 && NavService.running -> {
+                bar.visibility = View.VISIBLE
+                bar.progress = s.dlPct.coerceAtLeast(3)
+            }
+            else -> bar.visibility = View.GONE
+        }
+        val info = findViewById<TextView>(R.id.mapInfo)
+        info.text = s.mapText
+        info.visibility = if (s.mapText.isNotBlank() && NavService.running) View.VISIBLE else View.GONE
+        val row = findViewById<View>(R.id.navRow)
+        row.visibility = if (s.hasRoute && NavService.running) View.VISIBLE else View.GONE
+        if (s.hasRoute) {
+            findViewById<TextView>(R.id.turnArrow).text = arrowOf(s.maneuver)
+            findViewById<TextView>(R.id.turnDist).text = distText(s.distTurn)
+            findViewById<TextView>(R.id.turnRoad).text = s.road
+            findViewById<TextView>(R.id.remainText).text = distText(s.remain)
+            findViewById<TextView>(R.id.etaText).text = if (s.etaMin > 0) "约 ${s.etaMin} 分钟" else "剩余"
+            findViewById<TextView>(R.id.lightText).text = if (s.lightDist >= 0) distText(s.lightDist) else "--"
+            findViewById<TextView>(R.id.lightSub).text = if (s.lightDist >= 0) "红绿灯 · 共${s.lightsLeft}" else "红绿灯"
+            findViewById<TextView>(R.id.limitText).text = if (s.limit > 0) "${s.limit}" else "--"
+            findViewById<TextView>(R.id.limitSub).text = if (s.camDist >= 0) "摄像头 ${distText(s.camDist)}" else "限速"
+        }
+        if (NavService.running && !NavService.simulating && s.speed > 0) speedView.text = "%.1f".format(s.speed)
+    }
+
+    private fun arrowOf(m: Int) = when (m) {
+        2 -> "↰"
+        3 -> "↱"
+        4 -> "↖"
+        5 -> "↗"
+        6 -> "↶"
+        7 -> "⚑"
+        else -> "↑"
+    }
+
+    private fun distText(m: Int) = if (m >= 1000) "%.1fkm".format(m / 1000.0) else "${m}m"
 
     private fun hideTips() {
         tipsBox.visibility = View.GONE
@@ -540,10 +575,7 @@ class MainActivity : AppCompatActivity() {
             list += Manifest.permission.BLUETOOTH_SCAN
             list += Manifest.permission.BLUETOOTH_CONNECT
         }
-        if (Build.VERSION.SDK_INT >= 33) {
-            list += Manifest.permission.POST_NOTIFICATIONS
-            list += Manifest.permission.NEARBY_WIFI_DEVICES
-        }
+        if (Build.VERSION.SDK_INT >= 33) list += Manifest.permission.POST_NOTIFICATIONS
         return list
     }
 
@@ -563,8 +595,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        UiTheme.apply(this)
+        if (mapView != null && Prefs.mapKey(this) != bootMapKey) {
+            recreate()
+            return
+        }
         mapView?.onResume()
-        NavService.listener = { status.text = it }
+        NavState.listen(stateListener)
+        renderState()
         NavService.routeListener = { ride ->
             activeRoute = ride
             refreshRouteLine(false)
@@ -584,11 +622,10 @@ class MainActivity : AppCompatActivity() {
             if (follow) map.moveCamera(CameraUpdateFactory.newLatLng(pos))
             activeRoute?.let { drawRoute(it.ahead(point.lng, point.lat)) }
         }
-        status.text = NavService.statusText
     }
 
     override fun onPause() {
-        NavService.listener = null
+        NavState.unlisten(stateListener)
         NavService.routeListener = null
         NavService.simListener = null
         mapView?.onPause()

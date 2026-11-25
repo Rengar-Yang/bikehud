@@ -1,7 +1,5 @@
 package com.bikehud.nav
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -39,7 +37,15 @@ data class RideRoute(
                 along = cum[i] + t * seg
             }
         }
-        val upcoming = steps.firstOrNull { it.endAlong > along + 8 && it.maneuver >= 2 }
+        val idx = steps.indexOfFirst { it.endAlong > along + 8 && it.maneuver >= 2 }
+        val upcoming = steps.getOrNull(idx)
+        val after = if (idx >= 0) steps.drop(idx + 1).firstOrNull { it.maneuver >= 2 } else null
+        val nextManeuver = when {
+            upcoming == null -> 0
+            after != null && after.endAlong - upcoming.endAlong < 300 -> after.maneuver
+            after == null && distanceM - upcoming.endAlong < 300 -> 7
+            else -> 0
+        }
         val maneuver = upcoming?.maneuver ?: 7
         val distTurn = if (upcoming != null) (upcoming.endAlong - along).coerceAtLeast(0.0) else (distanceM - along).coerceAtLeast(0.0)
         val name = when {
@@ -48,7 +54,7 @@ data class RideRoute(
             upcoming.action.isNotBlank() -> upcoming.action
             else -> ""
         }
-        return Progress(along, (distanceM - along).coerceAtLeast(0.0), distTurn, maneuver, name, best)
+        return Progress(along, (distanceM - along).coerceAtLeast(0.0), distTurn, maneuver, name, best, nextManeuver)
     }
 
     fun pose(along: Double): Pair<LatLng, Double> {
@@ -121,12 +127,11 @@ data class Progress(
     val distTurn: Double,
     val maneuver: Int,
     val name: String,
-    val offRouteM: Double
+    val offRouteM: Double,
+    val nextManeuver: Int = 0
 )
 
 object Amap {
-    private const val MAP_W = 480
-    private const val MAP_H = 352
 
     fun geocode(key: String, address: String): LatLng {
         val url = "https://restapi.amap.com/v3/geocode/geo?address=${enc(address)}&key=${enc(key)}"
@@ -248,122 +253,110 @@ object Amap {
         return RideRoute(distance, duration, pts, cum, steps)
     }
 
-    data class MapIcon(val at: LatLng, val kind: Int)
-
-    /** 高德周边兴趣点，用来在码表上写中文地名。坐标已经是 GCJ-02。 */
-    fun landmarkNames(key: String, center: LatLng): List<Pair<LatLng, String>> {
-        if (key.isBlank()) return emptyList()
-        val url = String.format(
-            Locale.US,
-            "https://restapi.amap.com/v3/place/around?location=%.6f,%.6f&radius=1000&types=110000|050000|060000|080000|140000|150000&offset=20&page=1&extensions=base&key=%s",
-            center.lng,
-            center.lat,
-            enc(key)
-        )
-        val root = try {
-            JSONObject(getText(url))
-        } catch (_: Exception) {
-            return emptyList()
-        }
-        if (root.optString("status") != "1") return emptyList()
-        val arr = root.optJSONArray("pois") ?: return emptyList()
-        val out = ArrayList<Pair<LatLng, String>>()
-        for (i in 0 until arr.length()) {
-            val poi = arr.optJSONObject(i) ?: continue
-            val name = poi.optString("name").trim()
-            val loc = poi.optString("location")
-            if (name.length < 2 || !loc.contains(",")) continue
-            val xy = loc.split(",")
-            val lng = xy.getOrNull(0)?.toDoubleOrNull() ?: continue
-            val lat = xy.getOrNull(1)?.toDoubleOrNull() ?: continue
-            out.add(LatLng(lng, lat) to name)
-        }
-        return out
-    }
+    /** 驾车路线的一段：折线、这段里的红绿灯个数、段尾是否转弯。 */
+    class DriveStep(val poly: List<LatLng>, val lights: Int, val turn: Boolean)
 
     /**
-     * 码表只画：红绿灯(21) / 地铁站(24) / 超市(25)。
+     * 高德不提供红绿灯坐标，只有驾车路线会给每段的红绿灯个数。
+     * 沿骑行路线取途经点规划驾车路线，让它尽量走同一条路，再由 RouteFeatures 把个数落到路口上。
      */
-    fun mapIcons(key: String, center: LatLng): List<MapIcon> {
-        if (key.isBlank()) return emptyList()
-        data class Q(val types: String, val keywords: String, val fixedKind: Int, val radius: Int)
-        val queries = listOf(
-            Q("180400", "", 21, 2000),
-            Q("", "红绿灯", 21, 2000),
-            Q("150500|150700", "", 24, 1800),
-            Q("060400", "", 25, 1600)
-        )
-        val out = ArrayList<MapIcon>()
-        val seen = HashSet<String>()
-        for (q in queries) {
-            val sb = StringBuilder("https://restapi.amap.com/v3/place/around?location=")
-            sb.append(String.format(Locale.US, "%.6f,%.6f", center.lng, center.lat))
-            sb.append("&radius=").append(q.radius)
-            sb.append("&offset=50&page=1&extensions=base&sortrule=distance&key=").append(enc(key))
-            if (q.types.isNotBlank()) sb.append("&types=").append(enc(q.types))
-            if (q.keywords.isNotBlank()) sb.append("&keywords=").append(enc(q.keywords))
-            val root = try {
-                JSONObject(getText(sb.toString()))
-            } catch (_: Exception) {
-                continue
+    fun driveSteps(key: String, route: RideRoute): List<DriveStep> {
+        val end = route.cum.lastOrNull() ?: return emptyList()
+        if (end < 50) return emptyList()
+        val out = ArrayList<DriveStep>()
+        val chunk = 9000.0
+        var from = 0.0
+        while (from < end - 1) {
+            val to = minOf(end, from + chunk)
+            val n = ((to - from) / 500.0).toInt().coerceIn(0, 16)
+            val ways = (1..n).map { route.pose(from + (to - from) * it / (n + 1)).first }
+            out.addAll(driveChunk(key, route.pose(from).first, route.pose(to).first, ways))
+            from = to
+        }
+        return out
+    }
+
+    private fun driveChunk(key: String, a: LatLng, b: LatLng, ways: List<LatLng>): List<DriveStep> {
+        val wp = if (ways.isEmpty()) "" else "&waypoints=" + enc(ways.joinToString(";") { fmt(it) })
+        val url = "https://restapi.amap.com/v5/direction/driving?origin=${fmt(a)}&destination=${fmt(b)}$wp" +
+            "&strategy=2&show_fields=cost,navi,polyline&key=${enc(key)}"
+        val body = getText(url)
+        val root = try {
+            JSONObject(body)
+        } catch (_: Exception) {
+            throw IllegalStateException(explain(body))
+        }
+        if (root.optString("status") != "1") throw IllegalStateException(explain(body))
+        val steps = root.optJSONObject("route")?.optJSONArray("paths")?.optJSONObject(0)?.optJSONArray("steps")
+            ?: return emptyList()
+        val out = ArrayList<DriveStep>()
+        for (i in 0 until steps.length()) {
+            val s = steps.optJSONObject(i) ?: continue
+            val poly = s.optString("polyline").split(";").mapNotNull { pair ->
+                val xy = pair.split(",")
+                val lng = xy.getOrNull(0)?.toDoubleOrNull() ?: return@mapNotNull null
+                val lat = xy.getOrNull(1)?.toDoubleOrNull() ?: return@mapNotNull null
+                LatLng(lng, lat)
             }
-            if (root.optString("status") != "1") continue
-            val arr = root.optJSONArray("pois") ?: continue
+            if (poly.size < 2) continue
+            val lights = s.optJSONObject("cost")?.optString("traffic_lights")?.toIntOrNull() ?: 0
+            val action = s.optJSONObject("navi")?.optString("action").orEmpty()
+            val turn = action.contains("转") || action.contains("掉头")
+            out.add(DriveStep(poly, lights, turn))
+        }
+        return out
+    }
+
+    private fun fmt(p: LatLng) = String.format(Locale.US, "%.6f,%.6f", p.lng, p.lat)
+
+    /** 矩形内的高德兴趣点，坐标已经是 GCJ-02。a 是西南角，b 是东北角。 */
+    fun polygonPois(key: String, a: LatLng, b: LatLng, types: String, pages: Int): List<Spot> {
+        val out = ArrayList<Spot>()
+        for (page in 1..pages) {
+            val url = String.format(
+                Locale.US,
+                "https://restapi.amap.com/v3/place/polygon?polygon=%.6f,%.6f|%.6f,%.6f&types=%s&offset=25&page=%d&extensions=base&key=%s",
+                a.lng, b.lat, b.lng, a.lat, enc(types), page, enc(key)
+            )
+            val body = getText(url)
+            val root = try {
+                JSONObject(body)
+            } catch (_: Exception) {
+                throw IllegalStateException(explain(body))
+            }
+            if (root.optString("status") != "1") throw IllegalStateException(explain(body))
+            val arr = root.optJSONArray("pois") ?: break
             for (i in 0 until arr.length()) {
                 val poi = arr.optJSONObject(i) ?: continue
-                val kind = q.fixedKind
-                val loc = poi.optString("location")
-                if (!loc.contains(",")) continue
-                val xy = loc.split(",")
-                val lng = xy.getOrNull(0)?.toDoubleOrNull() ?: continue
-                val lat = xy.getOrNull(1)?.toDoubleOrNull() ?: continue
-                val dedupe = "$kind:${(lng * 5000).toInt()}:${(lat * 5000).toInt()}"
-                if (!seen.add(dedupe)) continue
-                out.add(MapIcon(LatLng(lng, lat), kind))
+                val code = poi.optString("typecode").substringBefore("|")
+                val type = poiType(code) ?: continue
+                val loc = poi.optString("location").split(",")
+                val lng = loc.getOrNull(0)?.toDoubleOrNull() ?: continue
+                val lat = loc.getOrNull(1)?.toDoubleOrNull() ?: continue
+                var name = OsmStore.cleanName(poi.optString("name"))
+                if (type == Poi.SUBWAY && name.isNotEmpty() && !name.endsWith("站")) name += "站"
+                out.add(Spot(type, 0, Geo.e7(lng), Geo.e7(lat), name))
             }
+            if (arr.length() < 25) break
         }
         return out
     }
 
-    fun staticMapJpeg(key: String, center: LatLng, zoom: Int, line: List<LatLng>): ByteArray {
-        val sb = StringBuilder("https://restapi.amap.com/v3/staticmap?location=")
-        sb.append(String.format(Locale.US, "%.6f,%.6f", center.lng, center.lat))
-        sb.append("&zoom=").append(zoom)
-        sb.append("&size=").append(MAP_W).append("*").append(MAP_H)
-        sb.append("&scale=1&key=").append(enc(key))
-        if (line.size >= 2) {
-            val body = line.joinToString(";") { String.format(Locale.US, "%.6f,%.6f", it.lng, it.lat) }
-            sb.append("&paths=").append(enc("14,0xFF2F6A,1,,:$body"))
-        }
-        val bytes = getBytes(sb.toString())
-        if (bytes.isEmpty() || bytes[0] == '{'.code.toByte()) {
-            throw IllegalStateException(explain(bytes.toString(Charsets.UTF_8)))
-        }
-        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            ?: throw IllegalStateException("地图图片无法解码")
-        val scaled = if (bitmap.width == MAP_W && bitmap.height == MAP_H) {
-            bitmap
-        } else {
-            Bitmap.createScaledBitmap(bitmap, MAP_W, MAP_H, true).also { bitmap.recycle() }
-        }
-        return compress(scaled).also { scaled.recycle() }
+    private fun poiType(code: String): Int? = when {
+        code.startsWith("1804") -> Poi.LIGHT
+        code == "180101" || code == "180102" -> Poi.CAMERA
+        code.startsWith("1505") -> Poi.SUBWAY
+        code.startsWith("1507") -> Poi.BUS
+        code.startsWith("0604") || code.startsWith("0601") -> Poi.MARKET
+        code.startsWith("0602") -> Poi.STORE
+        code.startsWith("2003") -> Poi.TOILET
+        code.startsWith("0101") -> Poi.FUEL
+        code.startsWith("0901") -> Poi.HOSPITAL
+        code.startsWith("11") -> Poi.SIGHT
+        code.startsWith("1412") -> Poi.SCHOOL
+        else -> null
     }
 
-    const val width = MAP_W
-    const val height = MAP_H
-
-    private fun compress(bitmap: Bitmap): ByteArray {
-        var quality = 70
-        var out = ByteArray(0)
-        while (quality >= 25) {
-            val stream = java.io.ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, stream)
-            out = stream.toByteArray()
-            if (out.size <= 40000) return out
-            quality -= 15
-        }
-        return out
-    }
 
     fun explain(body: String): String {
         val info = try {

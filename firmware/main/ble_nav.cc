@@ -21,17 +21,28 @@ enum {
     IDX_SVC,
     IDX_CHAR,
     IDX_CHAR_VAL,
+    IDX_NOTE,
+    IDX_NOTE_VAL,
+    IDX_NOTE_CFG,
     IDX_NB,
 };
 
 static uint16_t handles[IDX_NB];
+static esp_gatt_if_t g_if = ESP_GATT_IF_NONE;
+static volatile int g_conn = -1;
+static volatile bool g_subscribed = false;
 
 static const uint16_t service_uuid = 0xFFE0;
 static const uint16_t char_uuid = 0xFFE1;
+static const uint16_t note_uuid = 0xFFE2;
 static const uint16_t primary_service_uuid = ESP_GATT_UUID_PRI_SERVICE;
 static const uint16_t character_declaration_uuid = ESP_GATT_UUID_CHAR_DECLARE;
+static const uint16_t client_config_uuid = ESP_GATT_UUID_CHAR_CLIENT_CONFIG;
 static const uint8_t char_prop = ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_WRITE_NR;
+static const uint8_t note_prop = ESP_GATT_CHAR_PROP_BIT_NOTIFY | ESP_GATT_CHAR_PROP_BIT_READ;
 static uint8_t char_value[4];
+static uint8_t note_value[4];
+static uint8_t note_cfg[2] = {0, 0};
 
 /* Flags + service UUID 0xFFE0 + name BikeHud */
 static uint8_t raw_adv[] = {
@@ -57,7 +68,26 @@ static const esp_gatts_attr_db_t gatt_db[IDX_NB] = {
     [IDX_CHAR_VAL] = {{ESP_GATT_AUTO_RSP},
                       {ESP_UUID_LEN_16, (uint8_t *)&char_uuid, ESP_GATT_PERM_WRITE, 512, sizeof(char_value),
                        char_value}},
+    [IDX_NOTE] = {{ESP_GATT_AUTO_RSP},
+                  {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid, ESP_GATT_PERM_READ, sizeof(uint8_t),
+                   sizeof(uint8_t), (uint8_t *)&note_prop}},
+    [IDX_NOTE_VAL] = {{ESP_GATT_AUTO_RSP},
+                      {ESP_UUID_LEN_16, (uint8_t *)&note_uuid, ESP_GATT_PERM_READ, 244, sizeof(note_value),
+                       note_value}},
+    [IDX_NOTE_CFG] = {{ESP_GATT_AUTO_RSP},
+                      {ESP_UUID_LEN_16, (uint8_t *)&client_config_uuid, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
+                       sizeof(note_cfg), sizeof(note_cfg), note_cfg}},
 };
+
+bool ble_nav_notify(const uint8_t *data, uint16_t len)
+{
+    int conn = g_conn;
+    if (conn < 0 || g_if == ESP_GATT_IF_NONE || !g_subscribed || len == 0) {
+        return false;
+    }
+    return esp_ble_gatts_send_indicate(g_if, (uint16_t)conn, handles[IDX_NOTE_VAL], len, (uint8_t *)data, false) ==
+           ESP_OK;
+}
 
 static void gap_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
 {
@@ -72,6 +102,13 @@ static void gap_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *pa
             ESP_LOGE(TAG, "advertising failed");
         }
         break;
+    case ESP_GAP_BLE_SET_PKT_LENGTH_COMPLETE_EVT:
+        ESP_LOGI(TAG, "data length rx %d tx %d", param->pkt_data_length_cmpl.params.rx_len,
+                 param->pkt_data_length_cmpl.params.tx_len);
+        break;
+    case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:
+        ESP_LOGI(TAG, "conn interval %d x1.25ms", param->update_conn_params.conn_int);
+        break;
     default:
         break;
     }
@@ -81,6 +118,7 @@ static void profile_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, 
 {
     switch (event) {
     case ESP_GATTS_REG_EVT:
+        g_if = gatts_if;
         esp_ble_gap_set_device_name(DEVICE_NAME);
         esp_ble_gap_config_adv_data_raw(raw_adv, sizeof(raw_adv));
         esp_ble_gatts_create_attr_tab(gatt_db, gatts_if, IDX_NB, 0);
@@ -94,15 +132,23 @@ static void profile_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, 
         }
         break;
     case ESP_GATTS_WRITE_EVT:
-        if (!param->write.is_prep && param->write.handle == handles[IDX_CHAR_VAL]) {
-            nav_on_packet(param->write.value, param->write.len);
+        if (param->write.is_prep) {
+            break;
         }
-        if (param->write.need_rsp) {
-            esp_ble_gatts_send_response(gatts_if, param->write.conn_id, param->write.trans_id, ESP_GATT_OK, NULL);
+        if (param->write.handle == handles[IDX_CHAR_VAL]) {
+            nav_on_packet(param->write.value, param->write.len);
+        } else if (param->write.handle == handles[IDX_NOTE_CFG] && param->write.len == 2) {
+            g_subscribed = (param->write.value[0] & 0x01) != 0;
+            ESP_LOGI(TAG, "notify %s", g_subscribed ? "on" : "off");
+            if (g_subscribed) {
+                nav_on_subscribed();
+            }
         }
         break;
     case ESP_GATTS_CONNECT_EVT: {
         ESP_LOGI(TAG, "phone connected");
+        g_conn = param->connect.conn_id;
+        g_subscribed = false;
         nav_on_link(true);
         esp_ble_conn_update_params_t conn = {0};
         memcpy(conn.bda, param->connect.remote_bda, sizeof(esp_bd_addr_t));
@@ -111,10 +157,13 @@ static void profile_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, 
         conn.latency = 0;
         conn.timeout = 400;
         esp_ble_gap_update_conn_params(&conn);
+        esp_ble_gap_set_pkt_data_len(param->connect.remote_bda, 251);
         break;
     }
     case ESP_GATTS_DISCONNECT_EVT:
-        ESP_LOGI(TAG, "phone disconnected");
+        ESP_LOGI(TAG, "phone disconnected 0x%x", param->disconnect.reason);
+        g_conn = -1;
+        g_subscribed = false;
         nav_on_link(false);
         esp_ble_gap_start_advertising(&adv_params);
         break;

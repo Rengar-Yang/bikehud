@@ -1,8 +1,19 @@
 package com.bikehud.nav
 
+import java.util.zip.CRC32
+import java.util.zip.Deflater
+
 /** 和固件 nav_model.cc 同一套小端协议。 */
 object Proto {
-    private fun utf8Fit(raw: ByteArray, limit: Int): Int {
+    const val NAV_LEN = 72
+    const val FLAG_NIGHT = 0x01
+    const val FLAG_OFFROUTE = 0x02
+    const val FLAG_SIM = 0x04
+    const val FLAG_ROUTE = 0x08
+    const val FLAG_REROUTE = 0x10
+    const val NONE16 = 0xFFFF
+
+    fun utf8Fit(raw: ByteArray, limit: Int): Int {
         var end = minOf(raw.size, limit)
         if (end == raw.size || end == 0) return end
         while (end > 0 && (raw[end - 1].toInt() and 0xC0) == 0x80) end--
@@ -18,84 +29,123 @@ object Proto {
         return if (end - 1 + seq > limit) end - 1 else end
     }
 
-    private fun u16(v: Int): ByteArray = byteArrayOf(
-        (v and 0xff).toByte(),
-        (v ushr 8 and 0xff).toByte()
+    private fun put16(out: ByteArray, at: Int, v: Int) {
+        out[at] = (v and 0xff).toByte()
+        out[at + 1] = (v ushr 8 and 0xff).toByte()
+    }
+
+    private fun put24(out: ByteArray, at: Int, v: Int) {
+        out[at] = (v and 0xff).toByte()
+        out[at + 1] = (v ushr 8 and 0xff).toByte()
+        out[at + 2] = (v ushr 16 and 0xff).toByte()
+    }
+
+    private fun put32(out: ByteArray, at: Int, v: Int) {
+        out[at] = (v and 0xff).toByte()
+        out[at + 1] = (v ushr 8 and 0xff).toByte()
+        out[at + 2] = (v ushr 16 and 0xff).toByte()
+        out[at + 3] = (v ushr 24 and 0xff).toByte()
+    }
+
+    class Nav(
+        val speedX10: Int,
+        val bearingX10: Int,
+        val distTurnM: Int,
+        val remainM: Int,
+        val etaMin: Int,
+        val maneuver: Int,
+        val latE7: Int,
+        val lngE7: Int,
+        val name: String,
+        val speedLimit: Int = 0,
+        val flags: Int = 0,
+        val lightDist: Int = NONE16,
+        val lightsLeft: Int = 0,
+        val camDist: Int = NONE16,
+        val progressPm: Int = NONE16,
+        val clockMin: Int = NONE16,
+        val nextManeuver: Int = 0,
+        val dlPct: Int = 0xFF
     )
 
-    private fun u32(v: Int): ByteArray = byteArrayOf(
-        (v and 0xff).toByte(),
-        (v ushr 8 and 0xff).toByte(),
-        (v ushr 16 and 0xff).toByte(),
-        (v ushr 24 and 0xff).toByte()
-    )
-
-    fun nav(
-        speedX10: Int,
-        bearingX10: Int,
-        distTurnM: Int,
-        remainM: Int,
-        etaMin: Int,
-        maneuver: Int,
-        latE7: Int,
-        lngE7: Int,
-        localHour: Int,
-        name: String
-    ): ByteArray {
-        val raw = name.toByteArray(Charsets.UTF_8)
-        val n = utf8Fit(raw, 31)
-        val out = ByteArray(57)
+    fun nav(n: Nav): ByteArray {
+        val raw = n.name.toByteArray(Charsets.UTF_8)
+        val len = utf8Fit(raw, 31)
+        val out = ByteArray(NAV_LEN)
         out[0] = 0x01
-        u16(speedX10).copyInto(out, 1)
-        u16(bearingX10).copyInto(out, 3)
-        u32(distTurnM).copyInto(out, 5)
-        u32(remainM).copyInto(out, 9)
-        u16(etaMin).copyInto(out, 13)
-        out[15] = maneuver.toByte()
-        u32(latE7).copyInto(out, 16)
-        u32(lngE7).copyInto(out, 20)
-        // 原先 zoom 位改发本地小时 0..23，供码表昼夜主题
-        out[24] = localHour.coerceIn(0, 23).toByte()
-        if (n > 0) raw.copyInto(out, 25, 0, n)
+        put16(out, 1, n.speedX10)
+        put16(out, 3, n.bearingX10)
+        put32(out, 5, n.distTurnM)
+        put32(out, 9, n.remainM)
+        put16(out, 13, n.etaMin)
+        out[15] = n.maneuver.toByte()
+        put32(out, 16, n.latE7)
+        put32(out, 20, n.lngE7)
+        out[24] = n.speedLimit.coerceIn(0, 255).toByte()
+        if (len > 0) raw.copyInto(out, 25, 0, len)
+        out[57] = n.flags.toByte()
+        put16(out, 58, n.lightDist.coerceIn(0, NONE16))
+        out[60] = n.lightsLeft.coerceIn(0, 255).toByte()
+        put16(out, 61, n.camDist.coerceIn(0, NONE16))
+        put16(out, 63, n.progressPm.coerceIn(0, NONE16))
+        put16(out, 65, n.clockMin.coerceIn(0, NONE16))
+        out[67] = n.nextManeuver.toByte()
+        out[68] = n.dlPct.coerceIn(0, 255).toByte()
         return out
     }
 
-    fun roads(latE7: Int, lngE7: Int, nbytes: Int, nroads: Int, npoints: Int): ByteArray {
-        val out = ByteArray(16)
-        out[0] = 0x05
-        out[1] = 2
-        u32(latE7).copyInto(out, 2)
-        u32(lngE7).copyInto(out, 6)
-        u16(nbytes).copyInto(out, 10)
-        u16(nroads).copyInto(out, 12)
-        u16(npoints).copyInto(out, 14)
-        return out
+    class Frame(val header: ByteArray, val z: ByteArray, val id: Int, val rawSize: Int)
+
+    fun frame(id: Int, latE7: Int, lngE7: Int, raw: ByteArray): Frame {
+        val deflater = Deflater(Deflater.BEST_COMPRESSION)
+        deflater.setInput(raw)
+        deflater.finish()
+        val bos = java.io.ByteArrayOutputStream(raw.size / 2 + 64)
+        val buf = ByteArray(16384)
+        while (!deflater.finished()) {
+            val n = deflater.deflate(buf)
+            bos.write(buf, 0, n)
+        }
+        deflater.end()
+        val z = bos.toByteArray()
+        val crc = CRC32().apply { update(z) }.value.toInt()
+        val head = ByteArray(24)
+        head[0] = 0x05
+        head[1] = 3
+        put32(head, 2, latE7)
+        put32(head, 6, lngE7)
+        put32(head, 10, raw.size)
+        put32(head, 14, z.size)
+        put32(head, 18, crc)
+        put16(head, 22, id)
+        return Frame(head, z, id, raw.size)
     }
 
-    fun meta(zoom: Int, latE7: Int, lngE7: Int, w: Int, h: Int, jpegLen: Int): ByteArray {
-        val out = ByteArray(18)
-        out[0] = 0x03
-        out[1] = zoom.toByte()
-        u32(latE7).copyInto(out, 2)
-        u32(lngE7).copyInto(out, 6)
-        u16(w).copyInto(out, 10)
-        u16(h).copyInto(out, 12)
-        u32(jpegLen).copyInto(out, 14)
-        return out
-    }
-
-    fun chunk(offset: Int, total: Int, payload: ByteArray): ByteArray {
-        val out = ByteArray(5 + payload.size)
+    fun chunk(offset: Int, z: ByteArray, len: Int): ByteArray {
+        val out = ByteArray(4 + len)
         out[0] = 0x02
-        u16(offset).copyInto(out, 1)
-        u16(total).copyInto(out, 3)
-        payload.copyInto(out, 5)
+        put24(out, 1, offset)
+        z.copyInto(out, 4, offset, offset + len)
         return out
     }
 
-    /** 打开码表 SoftAP，准备收大地图 */
-    fun wifiOn(): ByteArray = byteArrayOf(0x10)
+    fun commit(id: Int): ByteArray {
+        val out = ByteArray(3)
+        out[0] = 0x06
+        put16(out, 1, id)
+        return out
+    }
 
-    /** 关闭 SoftAP，把射频还给 BLE */
-    fun wifiOff(): ByteArray = byteArrayOf(0x11)
+    fun settings(values: Map<Int, Int>): ByteArray {
+        val out = ByteArray(1 + values.size * 2)
+        out[0] = 0x07
+        var i = 1
+        for ((k, v) in values) {
+            out[i++] = k.toByte()
+            out[i++] = v.coerceIn(0, 255).toByte()
+        }
+        return out
+    }
+
+    fun askSettings(): ByteArray = byteArrayOf(0x08)
 }

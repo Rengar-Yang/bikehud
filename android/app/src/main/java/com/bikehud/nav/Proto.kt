@@ -65,7 +65,9 @@ object Proto {
         val progressPm: Int = NONE16,
         val clockMin: Int = NONE16,
         val nextManeuver: Int = 0,
-        val dlPct: Int = 0xFF
+        val dlPct: Int = 0xFF,
+        val signManeuver: Int = 0,
+        val signDist: Int = NONE16
     )
 
     fun nav(n: Nav): ByteArray {
@@ -91,6 +93,8 @@ object Proto {
         put16(out, 65, n.clockMin.coerceIn(0, NONE16))
         out[67] = n.nextManeuver.toByte()
         out[68] = n.dlPct.coerceIn(0, 255).toByte()
+        out[69] = n.signManeuver.coerceIn(0, 255).toByte()
+        put16(out, 70, n.signDist.coerceIn(0, NONE16))
         return out
     }
 

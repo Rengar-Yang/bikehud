@@ -3,6 +3,7 @@ package com.bikehud.nav
 import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -21,6 +22,9 @@ class RouteFeatures(val route: RideRoute) {
     @Volatile var limitMarks: List<Mark> = emptyList()
         private set
     @Volatile var builtVersion = -1
+        private set
+    /** 路线与支路的交叉点，按沿线距离排序。 */
+    @Volatile var junctions: DoubleArray = DoubleArray(0)
         private set
     @Volatile var drive: List<Amap.DriveStep> = emptyList()
         private set
@@ -81,8 +85,106 @@ class RouteFeatures(val route: RideRoute) {
         lights = cluster(lightsRaw, 45.0)
         cameras = cluster(camsRaw, 60.0)
         limitMarks = limits(speedWays)
+        junctions = findJunctions(roads)
         if (drive === steps) builtVersion = version
     }
+
+    /**
+     * 中间还有路口时，当前提示改成直行，距离改到下一个路口。
+     * 转弯本身留在 signManeuver / signDist，给第三人称的转向牌用。
+     */
+    fun guide(base: Progress): Progress {
+        val along = base.along
+        val js = junctions
+        val holdingTurn = base.maneuver in 2..6
+        val turnAhead = base.signManeuver in 2..6 && base.signDist >= 0
+        /* 弯心前后这一段都保持转弯。70 米以内的路口就是这次要转的路口，不能改成直行。 */
+        if (holdingTurn && (!turnAhead || base.signDist <= 70.0)) return base
+        val horizon = if (turnAhead) along + base.signDist else along + base.remain
+        var at = Double.POSITIVE_INFINITY
+        if (base.maneuver !in 2..6) {
+            val stepAt = along + base.distTurn
+            if (stepAt < horizon - 22.0) at = stepAt
+        }
+        if (js.isNotEmpty()) {
+            val minAt = along - 8.0
+            val limit = horizon - if (turnAhead) 70.0 else 15.0
+            var lo = 0
+            var hi = js.size
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (js[mid] <= minAt) lo = mid + 1 else hi = mid
+            }
+            if (lo < js.size && js[lo] < limit && js[lo] < at) at = js[lo]
+        }
+        if (at == Double.POSITIVE_INFINITY) return base
+        return base.copy(distTurn = (at - along).coerceAtLeast(0.0), maneuver = 1)
+    }
+
+    /** 路线穿过支路的位置。同一路口的多次相交合成一个。 */
+    private fun findJunctions(roads: List<Way>): DoubleArray {
+        val nseg = rx.size - 1
+        if (nseg < 1 || roads.isEmpty()) return DoubleArray(0)
+        val cell = 80.0
+        val lists = HashMap<Long, ArrayList<Int>>()
+        for (i in 0 until nseg) {
+            val ix0 = floor(minOf(rx[i], rx[i + 1]) / cell).toInt()
+            val ix1 = floor(maxOf(rx[i], rx[i + 1]) / cell).toInt()
+            val iy0 = floor(minOf(ry[i], ry[i + 1]) / cell).toInt()
+            val iy1 = floor(maxOf(ry[i], ry[i + 1]) / cell).toInt()
+            for (ix in ix0..ix1) {
+                for (iy in iy0..iy1) {
+                    lists.getOrPut(cellKey(ix, iy)) { ArrayList(4) }.add(i)
+                }
+            }
+        }
+        val stamp = IntArray(nseg)
+        var gen = 0
+        val hits = ArrayList<Double>()
+        for (w in roads) {
+            val m = w.size
+            if (m < 2) continue
+            for (j in 0 until m - 1) {
+                val ax = (w.xy[j * 2] / 1e7 - lng0) * kx
+                val ay = (w.xy[j * 2 + 1] / 1e7 - lat0) * ky
+                val bx = (w.xy[j * 2 + 2] / 1e7 - lng0) * kx
+                val by = (w.xy[j * 2 + 3] / 1e7 - lat0) * ky
+                if (maxOf(ax, bx) < minX || minOf(ax, bx) > maxX || maxOf(ay, by) < minY || minOf(ay, by) > maxY) continue
+                gen++
+                if (gen == Int.MAX_VALUE) {
+                    stamp.fill(0)
+                    gen = 1
+                }
+                val ix0 = floor(minOf(ax, bx) / cell).toInt() - 1
+                val ix1 = floor(maxOf(ax, bx) / cell).toInt() + 1
+                val iy0 = floor(minOf(ay, by) / cell).toInt() - 1
+                val iy1 = floor(maxOf(ay, by) / cell).toInt() + 1
+                for (ix in ix0..ix1) {
+                    for (iy in iy0..iy1) {
+                        val segs = lists[cellKey(ix, iy)] ?: continue
+                        for (i in segs) {
+                            if (stamp[i] == gen) continue
+                            stamp[i] = gen
+                            val t = cross(rx[i], ry[i], rx[i + 1], ry[i + 1], ax, ay, bx, by) ?: continue
+                            val along = route.cum[i] + t * (route.cum[i + 1] - route.cum[i])
+                            if (along > 8) hits.add(along)
+                        }
+                    }
+                }
+            }
+        }
+        if (hits.isEmpty()) return DoubleArray(0)
+        hits.sort()
+        val out = ArrayList<Double>(hits.size)
+        for (h in hits) {
+            val last = out.lastOrNull()
+            if (last != null && h - last < 32.0) continue
+            out.add(h)
+        }
+        return out.toDoubleArray()
+    }
+
+    private fun cellKey(ix: Int, iy: Int): Long = (ix.toLong() shl 32) xor (iy.toLong() and 0xffffffffL)
 
     private fun crossWeight(cls: Int) = when (cls) {
         OsmStore.CLS_MAJOR -> 4.0

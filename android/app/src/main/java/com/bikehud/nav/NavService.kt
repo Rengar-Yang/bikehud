@@ -99,6 +99,12 @@ class NavService : Service() {
     @Volatile private var riderAlong = 0.0
     private var snapAlong = -1.0
     private var snapEpoch = -1
+    private var matchAlong = -1.0
+    private var matchEpoch = -1
+    /** 这次转弯的弯心里程。过弯 45 米之前，不允许提示变成下一条直行。 */
+    private var turnLockAlong = -1.0
+    private var turnLockManeuver = 0
+    private var turnLockEpoch = -1
     private var shownBearing = -1.0
     private var weatherTryAt = 0L
     @Volatile private var weatherSentAt = 0L
@@ -353,7 +359,15 @@ class NavService : Service() {
             UiTheme.applyLater(this)
         }
         val ride = route
-        val progress = ride?.progress(here.lng, here.lat)
+        val hint = if (matchEpoch == routeEpoch) matchAlong else -1.0
+        val progress = ride?.progress(here.lng, here.lat, hint)
+        if (progress != null && progress.offRouteM < 35.0) {
+            matchAlong = progress.along
+            matchEpoch = routeEpoch
+        } else if (progress == null || progress.offRouteM > 60.0) {
+            matchAlong = -1.0
+            matchEpoch = -1
+        }
         riderAlong = progress?.along ?: 0.0
         val shown = steady(here, ride, progress)
         if (ble.ready.get() && ble.mtu >= Proto.NAV_LEN + 3) {
@@ -513,6 +527,33 @@ class NavService : Service() {
         return LatLng(lng, lat)
     }
 
+    /**
+     * 一旦进入转弯前 80 米，就把这次转弯锁住，直到过了弯心 45 米。
+     * 否则路口判断或定位向前跳一下，弯还没转完就会变成下一条直行。
+     */
+    private fun keepTurn(raw: Progress, guided: Progress): Progress {
+        if (turnLockEpoch != routeEpoch) {
+            turnLockAlong = -1.0
+            turnLockManeuver = 0
+            turnLockEpoch = routeEpoch
+        }
+        if (raw.maneuver in 2..6 && raw.signDist in 0.0..80.0) {
+            turnLockAlong = raw.along + raw.signDist
+            turnLockManeuver = raw.maneuver
+        }
+        if (turnLockAlong >= 0.0 && raw.along < turnLockAlong + 45.0 && guided.maneuver !in 2..6) {
+            return guided.copy(
+                maneuver = turnLockManeuver,
+                distTurn = (turnLockAlong - raw.along).coerceAtLeast(0.0)
+            )
+        }
+        if (turnLockAlong >= 0.0 && raw.along >= turnLockAlong + 45.0) {
+            turnLockAlong = -1.0
+            turnLockManeuver = 0
+        }
+        return guided
+    }
+
     private fun sendNav(here: LatLng, loc: Location?, ride: RideRoute?, progress: Progress?) {
         val remain = progress?.remain ?: 0.0
         val speed = if (simulating) speedKmh else if (loc != null && loc.hasSpeed() && loc.speed > 1.2f) loc.speed * 3.6 else speedKmh
@@ -524,6 +565,8 @@ class NavService : Service() {
         }
         val feats = features
         val along = progress?.along ?: 0.0
+        val guided = if (progress != null && feats != null) feats.guide(progress) else progress
+        val cue = if (progress != null && guided != null) keepTurn(progress, guided) else guided
         val light = feats?.lightAhead(along)
         val cam = feats?.cameraAhead(along)
         val limit = feats?.limitAt(along) ?: 0
@@ -537,13 +580,13 @@ class NavService : Service() {
         val nav = Proto.Nav(
             speedX10 = (speedKmh * 10).roundToInt().coerceIn(0, 3000),
             bearingX10 = ((if (shownBearing >= 0) shownBearing else bearing) * 10).roundToInt().coerceIn(0, 3599),
-            distTurnM = (progress?.distTurn ?: 0.0).roundToInt().coerceAtLeast(0),
+            distTurnM = (cue?.distTurn ?: 0.0).roundToInt().coerceAtLeast(0),
             remainM = remain.roundToInt().coerceAtLeast(0),
             etaMin = eta.coerceAtLeast(0),
-            maneuver = if (ride == null) 0 else progress?.maneuver ?: 1,
+            maneuver = if (ride == null) 0 else cue?.maneuver ?: 1,
             latE7 = Geo.e7(here.lat),
             lngE7 = Geo.e7(here.lng),
-            name = progress?.name ?: "",
+            name = cue?.name ?: "",
             speedLimit = limit,
             flags = flags,
             lightDist = light?.first?.roundToInt()?.coerceAtMost(65000) ?: Proto.NONE16,
@@ -551,8 +594,10 @@ class NavService : Service() {
             camDist = cam?.roundToInt()?.coerceAtMost(65000) ?: Proto.NONE16,
             progressPm = tripProgress(ride, remain),
             clockMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE),
-            nextManeuver = progress?.nextManeuver ?: 0,
-            dlPct = dlPct
+            nextManeuver = cue?.nextManeuver ?: 0,
+            dlPct = dlPct,
+            signManeuver = cue?.signManeuver ?: 0,
+            signDist = cue?.signDist?.takeIf { it >= 0 }?.roundToInt()?.coerceIn(0, Proto.NONE16) ?: Proto.NONE16
         )
         ble.write(Proto.nav(nav), false)
         NavState.speed = speedKmh

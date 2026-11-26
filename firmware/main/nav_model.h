@@ -39,6 +39,9 @@ typedef struct {
     uint16_t progress_pm;
     uint16_t clock_min;
     uint8_t next_maneuver;
+    /* 真正转弯的路口：界面在中间路口显示直行时，第三人称牌子仍画这个方向 */
+    uint8_t sign_mnv;
+    uint16_t sign_dist_m; /* NAV_NONE16 表示没有 */
     int64_t nav_us;
     uint32_t nav_seq;
     /* 正在接收的地图帧，-1 表示空闲 */

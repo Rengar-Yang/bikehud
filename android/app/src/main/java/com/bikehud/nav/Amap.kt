@@ -14,7 +14,9 @@ data class RideStep(
     val action: String,
     val startAlong: Double,
     val endAlong: Double,
-    val maneuver: Int
+    val maneuver: Int,
+    /** 这一段折线的最后一个点，用来找真正的弯心。 */
+    val endIndex: Int = 0
 )
 
 data class RideRoute(
@@ -24,38 +26,88 @@ data class RideRoute(
     val cum: List<Double>,
     val steps: List<RideStep>
 ) {
-    fun progress(lng: Double, lat: Double): Progress {
+    fun progress(lng: Double, lat: Double, hintAlong: Double = -1.0): Progress {
         if (points.size < 2) {
             return Progress(0.0, distanceM, distanceM, 7, "", distanceM)
         }
         var best = Double.MAX_VALUE
         var along = 0.0
-        for (i in 0 until points.size - 1) {
-            val (t, dist) = project(points[i], points[i + 1], lng, lat)
-            if (dist < best) {
-                best = dist
-                val seg = cum[i + 1] - cum[i]
-                along = cum[i] + t * seg
+        fun scan(from: Int, to: Int) {
+            for (i in from until to) {
+                val (t, dist) = project(points[i], points[i + 1], lng, lat)
+                if (dist < best) {
+                    best = dist
+                    val seg = cum[i + 1] - cum[i]
+                    along = cum[i] + t * seg
+                }
             }
         }
-        val idx = steps.indexOfFirst { it.endAlong > along + 8 && it.maneuver >= 2 }
-        val upcoming = steps.getOrNull(idx)
-        val after = if (idx >= 0) steps.drop(idx + 1).firstOrNull { it.maneuver >= 2 } else null
+        /* 只在上一次位置附近找，避免弯还没到就吸附到转过去之后的路上。 */
+        if (hintAlong >= 0.0 && cum.size >= 2) {
+            val lo = hintAlong - 40.0
+            val hi = hintAlong + 16.0
+            var from = 0
+            while (from < points.size - 2 && cum[from + 1] < lo) from++
+            var to = from + 1
+            while (to < points.size - 1 && cum[to] <= hi) to++
+            scan(from, to)
+            val localBest = best
+            val localAlong = along
+            if (best > 55.0) {
+                best = Double.MAX_VALUE
+                scan(0, points.size - 1)
+                if (along > hintAlong + 30.0 && localBest < 80.0) {
+                    best = localBest
+                    along = localAlong
+                }
+            }
+        } else {
+            scan(0, points.size - 1)
+        }
+        /* 转弯留到真正折角之后约 45 米。高德分段的终点经常在弯心前面，不能拿它当换提示的点。 */
+        val nextIdx = steps.indexOfFirst { holdPast(it) > along }
+        val next = steps.getOrNull(nextIdx)
+        var turn: RideStep? = null
+        if (nextIdx >= 0) {
+            for (i in nextIdx until steps.size) {
+                if (steps[i].maneuver in 2..6) {
+                    turn = steps[i]
+                    break
+                }
+            }
+        }
+        val turnAt = if (turn != null) cornerAlong(turn) else 0.0
+        /* 下一条指令如果就是转弯，才把它当成当前提示；前面的直行要先走完。
+         * 和弯心落在同一处（25 米内）的直行不算另一个路口。 */
+        val upcoming = when {
+            next == null -> null
+            turn != null && (next.maneuver in 2..6 || next.endAlong >= turnAt - 25.0) -> turn
+            else -> next
+        }
+        val after = if (upcoming == null) null else steps.firstOrNull { it.endAlong > upcoming.endAlong + 8 && it.maneuver >= 2 }
         val nextManeuver = when {
             upcoming == null -> 0
             after != null && after.endAlong - upcoming.endAlong < 300 -> after.maneuver
-            after == null && distanceM - upcoming.endAlong < 300 -> 7
+            after == null && upcoming.maneuver in 2..6 && distanceM - upcoming.endAlong < 300 -> 7
             else -> 0
         }
         val maneuver = upcoming?.maneuver ?: 7
-        val distTurn = if (upcoming != null) (upcoming.endAlong - along).coerceAtLeast(0.0) else (distanceM - along).coerceAtLeast(0.0)
+        val cueAt = when {
+            upcoming == null -> distanceM
+            upcoming.maneuver in 2..6 -> cornerAlong(upcoming)
+            else -> upcoming.endAlong
+        }
+        val distTurn = (cueAt - along).coerceAtLeast(0.0)
         val name = when {
             upcoming == null -> "终点"
             upcoming.road.isNotBlank() -> upcoming.road
             upcoming.action.isNotBlank() -> upcoming.action
             else -> ""
         }
-        return Progress(along, (distanceM - along).coerceAtLeast(0.0), distTurn, maneuver, name, best, nextManeuver)
+        val signManeuver = turn?.maneuver ?: 0
+        /* 过了弯心就变成负数，牌子不再画；提示文字仍由上面的滞留保住。 */
+        val signDist = if (turn != null) turnAt - along else -1.0
+        return Progress(along, (distanceM - along).coerceAtLeast(0.0), distTurn, maneuver, name, best, nextManeuver, signManeuver, signDist)
     }
 
     fun pose(along: Double): Pair<LatLng, Double> {
@@ -106,6 +158,59 @@ data class RideRoute(
         return (0 until 60).map { slice[(it * step).toInt()] }
     }
 
+    /** 转弯提示留到弯心后再走一段；直行过了路口就换。 */
+    private fun holdPast(step: RideStep): Double {
+        return if (step.maneuver in 2..6) cornerAlong(step) + 45.0 else step.endAlong + 18.0
+    }
+
+    /**
+     * 分段终点常常停在路口前面。在终点前后找折线转得最狠的那个点，当作真正的弯心。
+     */
+    private fun cornerAlong(step: RideStep): Double {
+        if (step.maneuver !in 2..6 || points.size < 3 || cum.size < 3) return step.endAlong
+        val last = points.lastIndex - 1
+        if (last < 1) return step.endAlong
+        var i = step.endIndex.coerceIn(1, last)
+        while (i > 1 && step.endAlong - cum[i] < 25.0) i--
+        var near = -1
+        var nearAng = 0.0
+        var far = -1
+        var farAng = 0.0
+        while (i <= last && cum[i] - step.endAlong < 120.0) {
+            val ang = vertexAngle(i)
+            if (kotlin.math.abs(cum[i] - step.endAlong) <= 35.0 && ang > nearAng) {
+                nearAng = ang
+                near = i
+            }
+            if (ang > farAng) {
+                farAng = ang
+                far = i
+            }
+            i++
+        }
+        val pick = when {
+            nearAng >= 22.0 -> near
+            farAng >= 22.0 -> far
+            else -> -1
+        }
+        return if (pick >= 0) cum[pick] else step.endAlong
+    }
+
+    private fun vertexAngle(i: Int): Double {
+        if (i < 1 || i >= points.lastIndex) return 0.0
+        val a = points[i - 1]
+        val b = points[i]
+        val c = points[i + 1]
+        fun east(p: LatLng, q: LatLng) = (q.lng - p.lng) * kotlin.math.cos(Math.toRadians(p.lat))
+        fun north(p: LatLng, q: LatLng) = q.lat - p.lat
+        val a1 = kotlin.math.atan2(east(a, b), north(a, b))
+        val a2 = kotlin.math.atan2(east(b, c), north(b, c))
+        var deg = Math.toDegrees(a2 - a1)
+        while (deg > 180.0) deg -= 360.0
+        while (deg < -180.0) deg += 360.0
+        return kotlin.math.abs(deg)
+    }
+
     private fun project(a: LatLng, b: LatLng, lng: Double, lat: Double): Pair<Double, Double> {
         val lat0 = a.lat
         fun x(p: LatLng) = (p.lng - a.lng) * 111320.0 * kotlin.math.cos(Math.toRadians(lat0))
@@ -129,7 +234,11 @@ data class Progress(
     val maneuver: Int,
     val name: String,
     val offRouteM: Double,
-    val nextManeuver: Int = 0
+    val nextManeuver: Int = 0,
+    /** 前方真正要转弯的动作，2..6；没有则为 0。界面在中间路口显示直行时，牌子仍用这个。 */
+    val signManeuver: Int = 0,
+    /** 沿路线到转弯路口的距离，米；没有则为 -1。 */
+    val signDist: Double = -1.0
 )
 
 object Amap {
@@ -260,26 +369,27 @@ object Amap {
         val stepsJson = path.getJSONArray("steps")
         val pts = ArrayList<LatLng>()
         val steps = ArrayList<RideStep>()
-        var along = 0.0
+        val ends = ArrayList<Int>()
         for (i in 0 until stepsJson.length()) {
             val step = stepsJson.getJSONObject(i)
-            val start = along
+            var last = if (pts.isEmpty()) 0 else pts.lastIndex
             val poly = step.optString("polyline")
             for (pair in poly.split(";")) {
                 if (!pair.contains(",")) continue
                 val xy = pair.split(",")
                 val p = LatLng(xy[0].toDouble(), xy[1].toDouble())
                 if (pts.isEmpty() || pts.last().lng != p.lng || pts.last().lat != p.lat) pts.add(p)
+                last = pts.lastIndex
             }
-            val dist = step.optDouble("distance", 0.0)
-            along += dist
+            ends.add(last)
             steps.add(
                 RideStep(
                     road = step.optString("road"),
                     action = step.optString("action"),
-                    startAlong = start,
-                    endAlong = along,
-                    maneuver = Geo.maneuverOf(step.optString("action"))
+                    startAlong = 0.0,
+                    endAlong = 0.0,
+                    maneuver = Geo.maneuverOf(step.optString("action")),
+                    endIndex = last
                 )
             )
         }
@@ -289,7 +399,16 @@ object Amap {
             if (i > 0) walked += Geo.haversine(pts[i - 1].lng, pts[i - 1].lat, pts[i].lng, pts[i].lat)
             cum.add(walked)
         }
-        val distance = path.optDouble("distance", along)
+        /* 高德的分段距离和折线长度会对不齐，用折线里程，弯心才落在路口上。 */
+        if (cum.isNotEmpty()) {
+            val last = cum.lastIndex
+            for (i in steps.indices) {
+                val endAt = ends[i].coerceIn(0, last)
+                val startAt = if (i == 0) 0.0 else cum[ends[i - 1].coerceIn(0, last)]
+                steps[i] = steps[i].copy(startAlong = startAt, endAlong = cum[endAt])
+            }
+        }
+        val distance = cum.lastOrNull() ?: path.optDouble("distance", 0.0)
         val duration = path.optDouble("duration", 0.0)
         return RideRoute(distance, duration, pts, cum, steps)
     }

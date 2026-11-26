@@ -49,6 +49,8 @@ static struct {
     uint16_t clock_min;
     int64_t clock_us;
     uint8_t next_maneuver;
+    uint8_t sign_mnv;
+    uint16_t sign_dist_m;
     uint8_t dl_pct;
     uint8_t wx[20];
     int64_t wx_us;
@@ -340,6 +342,7 @@ void nav_model_init(void)
     s.cam_dist = NAV_NONE16;
     s.progress_pm = NAV_NONE16;
     s.clock_min = NAV_NONE16;
+    s.sign_dist_m = NAV_NONE16;
     if (s.zbuf == NULL || s.raw == NULL || scratch == NULL || s.live == NULL) {
         ESP_LOGE(TAG, "map buffer alloc failed");
         return;
@@ -393,6 +396,12 @@ static void on_nav(const uint8_t *data, uint16_t len)
         s.clock_us = s.nav_us;
         s.next_maneuver = data[67];
         s.dl_pct = len >= 69 ? data[68] : 0xFF;
+        s.sign_mnv = 0;
+        s.sign_dist_m = NAV_NONE16;
+        if (len >= 72) {
+            s.sign_mnv = data[69];
+            s.sign_dist_m = rd_u16(data + 70);
+        }
     }
 }
 
@@ -580,6 +589,8 @@ void nav_copy_view(nav_view_t *out)
         out->clock_min = NAV_NONE16;
     }
     out->next_maneuver = s.next_maneuver;
+    out->sign_mnv = s.sign_mnv;
+    out->sign_dist_m = s.sign_dist_m;
     out->dl_pct = s.dl_pct <= 100 ? s.dl_pct : -1;
     out->nav_us = s.nav_us;
     out->nav_seq = s.nav_seq;

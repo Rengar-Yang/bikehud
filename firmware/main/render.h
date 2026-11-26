@@ -27,7 +27,9 @@ typedef struct {
     float mpp;     /* 米/像素，指观察点处 */
     float tilt;    /* 0 俯视，1 完全倾斜的 2.5D；中间值用于过渡动画 */
     float chase;   /* 0 普通 2.5D，1 第三人称（相机离地约 2 米）；只在 tilt=1 时生效 */
-    float turn_m;  /* 沿路线到下一个路口的距离，米；<0 没有 */
+    float turn_m;  /* 沿路线到当前提示点（直行或转弯），米；<0 没有 */
+    float sign_m;  /* 沿路线到真正转弯的路口，米；<0 不画转向牌 */
+    uint8_t sign_mnv;
     float anim;    /* 秒，给路线箭头做流动动画 */
     int cx;
     int cy;

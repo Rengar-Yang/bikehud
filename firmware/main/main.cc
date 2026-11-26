@@ -1085,6 +1085,10 @@ static void render_map_page(const nav_view_t *nav, const hud_flags_t *hf, const 
     v.tilt = tilt;
     v.chase = chase;
     v.turn_m = hf->show_turn ? (float)nav->dist_turn_m : -1.0f;
+    v.sign_m = (hf->route && nav->sign_dist_m != NAV_NONE16 && nav->sign_mnv >= 2 && nav->sign_mnv <= 6)
+                   ? (float)nav->sign_dist_m
+                   : -1.0f;
+    v.sign_mnv = nav->sign_mnv;
     v.anim = (float)fmod((double)esp_timer_get_time() / 1e6, 1000.0);
     v.cx = VIEW_W / 2;
     int cy_flat = heading_up ? 146 : 124;

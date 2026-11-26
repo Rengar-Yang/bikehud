@@ -1330,6 +1330,90 @@ static void draw_tree(const tree_t *t)
 }
 
 /* 楼块按远近排序后逐个画：先画朝向相机的墙（按朝向明暗），再盖楼顶 */
+static void lerp_i(int ax, int ay, int bx, int by, float t, int *x, int *y)
+{
+    *x = ax + (int)lroundf((float)(bx - ax) * t);
+    *y = ay + (int)lroundf((float)(by - ay) * t);
+}
+
+/* 墙面上的一块：t 从 0（地面）到 1（檐口），u 从左到右 */
+static void wall_patch(int g0x, int g0y, int r0x, int r0y, int g1x, int g1y, int r1x, int r1y, float t0, float t1,
+                       float u0, float u1, uint16_t c)
+{
+    int ax, ay, bx, by, cx, cy, dx, dy;
+    int x0, y0, x1, y1, x2, y2, x3, y3;
+    int xs[4];
+    int ys[4];
+    lerp_i(g0x, g0y, r0x, r0y, t0, &ax, &ay);
+    lerp_i(g1x, g1y, r1x, r1y, t0, &bx, &by);
+    lerp_i(g0x, g0y, r0x, r0y, t1, &cx, &cy);
+    lerp_i(g1x, g1y, r1x, r1y, t1, &dx, &dy);
+    lerp_i(ax, ay, bx, by, u0, &x0, &y0);
+    lerp_i(ax, ay, bx, by, u1, &x1, &y1);
+    lerp_i(cx, cy, dx, dy, u1, &x2, &y2);
+    lerp_i(cx, cy, dx, dy, u0, &x3, &y3);
+    xs[0] = x0;
+    ys[0] = y0;
+    xs[1] = x1;
+    ys[1] = y1;
+    xs[2] = x2;
+    ys[2] = y2;
+    xs[3] = x3;
+    ys[3] = y3;
+    fill_poly(xs, ys, 4, c);
+}
+
+/* 第三人称的墙：按层分成楼板和窗带。太小的墙仍是一整块。 */
+static void draw_facade(int g0x, int g0y, int g1x, int g1y, int r0x, int r0y, int r1x, int r1y, float height_m,
+                        int darken, uint16_t wall, int seed)
+{
+    int xs[4] = {g0x, g1x, r1x, r0x};
+    int ys[4] = {g0y, g1y, r1y, r0y};
+    int hpx = (abs(r0y - g0y) + abs(r1y - g1y)) / 2;
+    int wpx = abs(g1x - g0x) + abs(g1y - g0y);
+    int floors = (int)(height_m / 3.3f + 0.5f);
+    uint16_t body = shade(wall, darken);
+    if (floors < 3) {
+        floors = 3;
+    }
+    if (floors > 9) {
+        floors = 9;
+    }
+    if (hpx < 18 || wpx < 8) {
+        fill_poly(xs, ys, 4, body);
+        return;
+    }
+    uint16_t band = shade(wall, darken + 22);
+    uint16_t glass = pal->dark ? rd_rgb(42, 52, 72) : rd_rgb(58, 84, 108);
+    uint16_t lit = rd_rgb(255, 186, 78);
+    int cols = wpx / 18;
+    if (cols < 1) {
+        cols = 1;
+    }
+    if (cols > 4 || hpx < 28) {
+        cols = hpx < 28 ? 1 : cols;
+        if (cols > 4) {
+            cols = 4;
+        }
+    }
+    for (int f = 0; f < floors; f++) {
+        float b0 = (float)f / (float)floors;
+        float b1 = (float)(f + 1) / (float)floors;
+        wall_patch(g0x, g0y, r0x, r0y, g1x, g1y, r1x, r1y, b0, b1, 0.0f, 1.0f, (f & 1) ? band : body);
+        float t0 = b0 + (b1 - b0) * 0.28f;
+        float t1 = b0 + (b1 - b0) * 0.78f;
+        for (int c = 0; c < cols; c++) {
+            float u0 = 0.12f + 0.76f * ((float)c / (float)cols);
+            float u1 = 0.12f + 0.76f * ((float)(c + 1) / (float)cols) - 0.06f;
+            uint16_t wc = glass;
+            if (pal->dark && ((seed + f * 3 + c * 5) & 3) != 0) {
+                wc = lit;
+            }
+            wall_patch(g0x, g0y, r0x, r0y, g1x, g1y, r1x, r1y, t0, t1, u0, u1, wc);
+        }
+    }
+}
+
 static void draw_buildings_3d(const vec_geom_t *g, const map_view_t *v)
 {
     if (bld_idx == NULL) {
@@ -1368,10 +1452,9 @@ static void draw_buildings_3d(const vec_geom_t *g, const map_view_t *v)
     uint16_t wall = pal->building;
     uint16_t edge = v->mpp < 1.8f ? pal->building_edge : pal->building;
     if (cam.chase > 0.5f) {
-        /* 第三人称时楼和地面颜色拉开，墙面更实，不然楼像半透明的 */
-        roof = pal->dark ? rd_rgb(74, 80, 94) : rd_rgb(214, 200, 184);
-        wall = pal->dark ? rd_rgb(92, 98, 114) : rd_rgb(226, 206, 182);
-        edge = pal->dark ? rd_rgb(40, 44, 52) : rd_rgb(150, 132, 114);
+        /* 地面很亮，楼身用实色，边线仍用普通粗细和普通颜色 */
+        roof = pal->dark ? rd_rgb(96, 106, 128) : rd_rgb(186, 162, 140);
+        wall = pal->dark ? rd_rgb(148, 158, 182) : rd_rgb(108, 84, 66);
     }
     float lx = -0.7f, ly = 0.7f; /* 屏幕坐标：光从左前方来 */
     for (int b = 0; b < nb; b++) {
@@ -1380,9 +1463,12 @@ static void draw_buildings_3d(const vec_geom_t *g, const map_view_t *v)
         }
         const vec_road_t *road = &g->roads[bld_idx[b]];
         int n = road->n;
-        /* 高楼压缩，离观察点近的再压低，免得挡住车标附近；第三人称时用真实高度 */
-        float raw = road->h ? (float)road->h : 9.0f;
-        float hm = raw;
+        if (n < 3 || n > 256) {
+            continue;
+        }
+        /* 俯视时压矮，免得挡住车标；第三人称镜头贴地，按更高的视觉高度画，楼才立得起来 */
+        float stored = road->h ? (float)road->h : 0.0f;
+        float hm = stored > 0.0f ? stored : 9.0f;
         if (hm > 20.0f) {
             hm = 20.0f + (hm - 20.0f) * 0.4f;
         }
@@ -1392,10 +1478,15 @@ static void draw_buildings_3d(const vec_geom_t *g, const map_view_t *v)
         float near = (bld_key[bld_idx[b]] + 30.0f) / 150.0f;
         near = near < 0.3f ? 0.3f : (near > 1.0f ? 1.0f : near);
         hm *= near;
-        if (raw > 90.0f) {
-            raw = 90.0f;
+        float chase_h = stored > 0.0f ? stored : 12.0f;
+        chase_h = chase_h * 1.65f + 10.0f;
+        if (chase_h < 24.0f) {
+            chase_h = 24.0f;
         }
-        hm += (raw - hm) * cam.chase;
+        if (chase_h > 140.0f) {
+            chase_h = 140.0f;
+        }
+        hm += (chase_h - hm) * cam.chase;
         float z = hm * cam.inv * cam.tilt;
         long area2 = 0;
         for (int k = 0; k < n; k++) {
@@ -1422,6 +1513,10 @@ static void draw_buildings_3d(const vec_geom_t *g, const map_view_t *v)
             int j = (k + 1) % n;
             area2 += (long)gx[k] * gy[j] - (long)gx[j] * gy[k];
         }
+        static uint8_t wall_front[256];
+        for (int k = 0; k < n; k++) {
+            wall_front[k] = 0;
+        }
         if (z >= 1.5f) {
             for (int k = 0; k < n; k++) {
                 int j = (k + 1) % n;
@@ -1435,6 +1530,7 @@ static void draw_buildings_3d(const vec_geom_t *g, const map_view_t *v)
                 if ((qa > 0) != (area2 > 0) || qa == 0) {
                     continue;
                 }
+                wall_front[k] = 1;
                 float ex = (float)(gx[j] - gx[k]);
                 float ey = (float)(gy[j] - gy[k]);
                 float len = sqrtf(ex * ex + ey * ey);
@@ -1445,13 +1541,32 @@ static void draw_buildings_3d(const vec_geom_t *g, const map_view_t *v)
                     float ny = area2 > 0 ? -ex / len : ex / len;
                     lit = 0.5f + 0.5f * (nx * lx + ny * ly);
                 }
-                fill_poly(qx, qy, 4, shade(wall, 30 + (int)((1.0f - lit) * 90.0f)));
+                int darken = cam.chase > 0.5f ? 18 + (int)((1.0f - lit) * 55.0f) : 30 + (int)((1.0f - lit) * 90.0f);
+                if (cam.chase > 0.5f) {
+                    draw_facade(gx[k], gy[k], gx[j], gy[j], rx[k], ry[k], rx[j], ry[j], hm, darken, wall, b * 7 + k);
+                } else {
+                    fill_poly(qx, qy, 4, shade(wall, darken));
+                }
             }
         }
-        fill_poly(rx, ry, n, roof);
+        /* 第三人称镜头在楼腰，看不见楼顶，也不要把顶面透视画出来 */
+        if (cam.chase <= 0.5f) {
+            fill_poly(rx, ry, n, roof);
+        }
         for (int k = 0; k < n; k++) {
             int j = (k + 1) % n;
-            rd_line(rx[k], ry[k], rx[j], ry[j], 1, edge);
+            if (cam.chase > 0.5f) {
+                /* 只勾朝向镜头的墙框。檐口是墙的上沿，不是楼顶那一面 */
+                if (!wall_front[k]) {
+                    continue;
+                }
+                rd_line(rx[k], ry[k], rx[j], ry[j], 1, edge);
+                rd_line(gx[k], gy[k], gx[j], gy[j], 1, edge);
+                rd_line(gx[k], gy[k], rx[k], ry[k], 1, edge);
+                rd_line(gx[j], gy[j], rx[j], ry[j], 1, edge);
+            } else {
+                rd_line(rx[k], ry[k], rx[j], ry[j], 1, edge);
+            }
         }
     }
     while (ti < ntree) {
@@ -1515,6 +1630,14 @@ static void draw_dashed(const vec_geom_t *g, int cls, int w, uint16_t c, uint16_
 static bool turn_ok;
 static float turn_e;
 static float turn_n;
+static bool sign_ok;
+static float sign_e;
+static float sign_n;
+static float sign_ae; /* 转弯前的方向，用来确认已经离开当前车道 */
+static float sign_an;
+static bool sign_dir_ok;
+static float sign_fe; /* 转进去之后那条车道的方向 */
+static float sign_fn;
 
 /* 路面半宽（平面像素）：普通 2.5D 用屏幕线宽 w_px，第三人称过渡到真实宽度 width_m */
 static inline float world_halfw(float width_m, int w_px)
@@ -1720,6 +1843,9 @@ static void draw_route(const vec_geom_t *g, const map_view_t *v, int w)
     float pe = (float)pa->e + (float)(pb->e - pa->e) * best_t;
     float pn = (float)pa->n + (float)(pb->n - pa->n) * best_t;
     bool chev = cam.chase > 0.6f;
+    bool want_sign = v->sign_m >= 0.0f && v->sign_m <= 180.0f && v->sign_mnv >= 2 && v->sign_mnv <= 6;
+    float last_ue = 0.0f;
+    float last_un = 1.0f;
     const float gap = 7.0f;
     float next_chev = gap - fmodf(v->anim * 6.0f, gap);
     float walked = 0.0f;
@@ -1751,56 +1877,104 @@ static void draw_route(const vec_geom_t *g, const map_view_t *v, int w)
                     turn_n = pn + un * s;
                     turn_ok = true;
                 }
+                last_ue = ue;
+                last_un = un;
+                if (want_sign && !sign_ok && v->sign_m <= walked + len) {
+                    float s = v->sign_m - walked;
+                    sign_e = pe + ue * s;
+                    sign_n = pn + un * s;
+                    sign_ae = ue;
+                    sign_an = un;
+                    sign_ok = true;
+                }
+                /* 含着弯心的那一段还是当前车道。等走到下一段，而且方向已经转开，才算转进去的车道。 */
+                if (want_sign && sign_ok && !sign_dir_ok && walked >= v->sign_m - 0.4f) {
+                    float dot = ue * sign_ae + un * sign_an;
+                    if (dot < 0.92f) {
+                        float s = len < 8.0f ? len * 0.45f : 8.0f;
+                        sign_e = pe + ue * s;
+                        sign_n = pn + un * s;
+                        sign_fe = ue;
+                        sign_fn = un;
+                        sign_dir_ok = true;
+                    }
+                }
             }
             walked += len;
             pe = (float)q->e;
             pn = (float)q->n;
-            if ((turn_ok || v->turn_m < 0.0f) && (!chev || next_chev >= CHEV_RANGE_M)) {
+            bool sign_ready = !want_sign || (sign_ok && sign_dir_ok);
+            if ((turn_ok || v->turn_m < 0.0f) && sign_ready && (!chev || next_chev >= CHEV_RANGE_M)) {
                 return;
             }
         }
         r++;
         k = 0;
     }
+    if (sign_ok && !sign_dir_ok) {
+        float dot = last_ue * sign_ae + last_un * sign_an;
+        if (dot < 0.92f) {
+            sign_fe = last_ue;
+            sign_fn = last_un;
+            sign_dir_ok = true;
+        }
+    }
 }
 
-/* 下一个路口上方的光柱，像游戏里的任务点 */
-static void draw_beacon(void)
+/* 竖在路边的一个转弯箭头。shape 是 (沿目标路向前, 离地高度)，尖朝前进方向。 */
+static void draw_air_chevron(float e, float n, float fx, float fy, float ix, float iy, float scale, uint16_t face, uint16_t side)
 {
-    if (!turn_ok || cam.chase < 0.3f) {
+    static const float shape[4][2] = {{1.15f, 1.15f}, {-0.55f, 2.05f}, {0.15f, 1.15f}, {-0.55f, 0.25f}};
+    int xf[4], yf[4], xb[4], yb[4];
+    for (int i = 0; i < 4; i++) {
+        float a = shape[i][0] * scale;
+        float z = shape[i][1] * scale;
+        float e0 = e + fx * a;
+        float n0 = n + fy * a;
+        if (world_to_screen_z(e0, n0, z, &xf[i], &yf[i]) <= 0.0f) {
+            return;
+        }
+        if (world_to_screen_z(e0 + ix, n0 + iy, z, &xb[i], &yb[i]) <= 0.0f) {
+            return;
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) & 3;
+        int qx[4] = {xf[i], xf[j], xb[j], xb[i]};
+        int qy[4] = {yf[i], yf[j], yb[j], yb[i]};
+        fill_poly(qx, qy, 4, side);
+    }
+    fill_poly(xf, yf, 4, face);
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) & 3;
+        rd_line(xf[i], yf[i], xf[j], yf[j], 2, side);
+    }
+}
+
+/* 第三人称：竖着贴在转进去那条路的外侧边缘，一排 >>> 或 <<<，可以骑过去。 */
+static void draw_turn_sign(const map_view_t *v)
+{
+    if (!sign_ok || !sign_dir_ok || cam.chase < 0.5f || v->sign_mnv < 2 || v->sign_mnv > 6) {
         return;
     }
-    float fx;
-    float fy;
-    to_flat(turn_e, turn_n, &fx, &fy);
-    if (fy > cam.far_fy) {
+    float dist_m = hypotf(sign_e - cam.east, sign_n - cam.north);
+    if (dist_m < 5.0f || dist_m > 160.0f) {
         return;
     }
-    float gx, gy, tx, ty;
-    float k0 = cam_proj(fx, fy, 0.0f, &gx, &gy);
-    float k1 = cam_proj(fx, fy, 10.0f * cam.inv, &tx, &ty);
-    if (k0 <= 0.0f || k1 <= 0.0f) {
-        return;
+    bool left = v->sign_mnv == 2 || v->sign_mnv == 4 || v->sign_mnv == 6;
+    /* 竖在转进去那条车道的外侧，牌面朝路口，而不是顺着当前车道变成一条窄边 */
+    float sx = left ? -sign_fn : sign_fn;
+    float sy = left ? sign_fe : -sign_fe;
+    const float edge_m = 1.6f;
+    const float thick = 1.15f;
+    uint16_t face = rd_rgb(255, 220, 32);
+    uint16_t side = rd_rgb(120, 78, 8);
+    for (int i = 0; i < 3; i++) {
+        float along = 2.0f + (float)i * 7.0f;
+        float e = sign_e + sign_fe * along + sx * edge_m;
+        float n = sign_n + sign_fn * along + sy * edge_m;
+        draw_air_chevron(e, n, sign_fe, sign_fn, -sx * thick, -sy * thick, 2.05f, face, side);
     }
-    uint16_t c = pal->panel_hi;
-    disk_flat(fx, fy, 1.6f * cam.inv, c);
-    int w = (int)(0.7f * cam.inv * k0 + 0.5f);
-    w = w < 2 ? 2 : (w > 16 ? 16 : w);
-    int x = (int)lroundf(gx);
-    int y0 = (int)lroundf(ty);
-    int y1 = (int)lroundf(gy);
-    for (int y = y0; y <= y1; y++) {
-        int a = 60 + 140 * (y - y0) / (y1 - y0 + 1);
-        hspan_blend(y, x - w / 2, x + w / 2, c, (uint8_t)a);
-    }
-    int s = (int)(1.6f * cam.inv * k1 + 0.5f);
-    s = s < 5 ? 5 : (s > 16 ? 16 : s);
-    int dx[4] = {x, x + s, x, x - s};
-    int dy[4] = {y0 - 2 * s, y0 - s, y0, y0 - s};
-    fill_poly(dx, dy, 4, rd_rgb(255, 255, 255));
-    int ix[4] = {x, x + s - 2, x, x - s + 2};
-    int iy[4] = {y0 - 2 * s + 2, y0 - s, y0 - 2, y0 - s};
-    fill_poly(ix, iy, 4, c);
 }
 
 bool rd_turn_point(float *east, float *north)
@@ -2073,6 +2247,8 @@ void rd_map(const vec_geom_t *g, const map_view_t *v, const rect_t *avoid, int n
 {
     *nlabels = 0;
     turn_ok = false;
+    sign_ok = false;
+    sign_dir_ok = false;
     rd_fill(pal->ground);
     if (g == NULL || !g->ok || px_x == NULL) {
         return;
@@ -2140,12 +2316,16 @@ void rd_map(const vec_geom_t *g, const map_view_t *v, const rect_t *avoid, int n
         draw_lines(g, CLS_HIGHWAY, w_hw, pal->highway);
         draw_lines(g, CLS_CYCLE, w_minor > 2 ? w_minor : 2, pal->cycle);
     }
-    if (buildings_3d) {
+    /* 第三人称的楼放在雾之后，不然地平线那一层雾会把楼洗掉 */
+    if (buildings_3d && cam.chase <= 0.35f) {
         draw_buildings_3d(g, v);
     }
     draw_haze();
+    if (buildings_3d && cam.chase > 0.35f) {
+        draw_buildings_3d(g, v);
+    }
     draw_route(g, v, w_route);
-    draw_beacon();
+    draw_turn_sign(v);
     if (!v->clean) {
         place_pois(g, v, avoid, navoid, labels, nlabels);
     }
@@ -2217,6 +2397,12 @@ void rd_turn_icon(int cx, int cy, int size, uint8_t maneuver, uint16_t color)
         p[6] = {-0.26f, 0.12f};
         n = 7;
         tip = {-0.26f, 0.75f};
+        break;
+    case 1:
+        p[0] = {0, 0.95f};
+        p[1] = {0, -0.30f};
+        n = 2;
+        tip = {0, -0.95f};
         break;
     case 7: {
         int px0 = cx - (int)(0.40f * k);

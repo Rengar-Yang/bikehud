@@ -47,7 +47,30 @@ typedef struct {
     uint32_t map_frames;
     uint32_t map_bytes;
     uint32_t map_ms;
+    /* 天气，手机每 20 分钟左右发一次；超过 3 小时没更新就不显示 */
+    bool wx_ok;
+    int8_t wx_temp;
+    uint8_t wx_kind;    /* WX_* */
+    uint8_t wx_rain_in; /* 0 正在下，1..12 小时后有雨，0xFF 12 小时内无雨 */
+    uint8_t wx_pop;     /* 未来 3 小时最大降水概率 % */
+    int8_t wx_tmin;
+    int8_t wx_tmax;
+    uint8_t wx_wind;    /* 风力等级 */
+    uint8_t wx_hours[6][2]; /* 之后 6 小时：天气种类、气温（+128 偏移） */
 } nav_view_t;
+
+enum {
+    WX_NONE = 0,
+    WX_SUN = 1,
+    WX_CLOUD = 2,
+    WX_OVERCAST = 3,
+    WX_FOG = 4,
+    WX_RAIN_S = 5,
+    WX_RAIN_M = 6,
+    WX_RAIN_L = 7,
+    WX_STORM = 8,
+    WX_SNOW = 9,
+};
 
 typedef struct {
     int16_t e;
@@ -87,6 +110,7 @@ typedef struct {
     int npoi;
     double lat;
     double lng;
+    uint32_t seq; /* 第几版地图，绘制端据此判断要不要重建缓存 */
     bool ok;
 } vec_geom_t;
 
@@ -95,8 +119,10 @@ void nav_on_link(bool connected);
 void nav_on_subscribed(void);
 void nav_on_packet(const uint8_t *data, uint16_t len);
 void nav_copy_view(nav_view_t *out);
-/* 只有地图换代时才拷贝，返回是否拷贝了 */
-bool nav_copy_geom(vec_geom_t *out, uint32_t *version);
+/* 借用当前地图直接绘制，不再整份拷贝；借用期间解析线程不会替换它，用完必须 nav_geom_release。
+ * 没有地图时返回 NULL（仍需 release）。version 用来判断地图是否换代。 */
+const vec_geom_t *nav_geom_acquire(uint32_t *version);
+void nav_geom_release(void);
 /* 需要把设置或状态发给手机时由主循环调用 */
 void nav_send_settings(void);
 void nav_send_status(int battery, bool charging);

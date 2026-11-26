@@ -126,12 +126,13 @@ object Mvt {
                         for (p in parts(2)) ways.add(OsmStore.makeWay(base + seq++, OsmStore.CLS_STREAM, 0, "", p))
                     }
                     "landcover" -> if (f.type == 3 && cls in GREEN) {
-                        for (p in parts(4)) ways.add(OsmStore.makeWay(base + seq++, OsmStore.CLS_PARK, 0, "", p))
+                        val c = if (cls == "wood" || sub == "forest" || sub == "wood") OsmStore.CLS_WOOD else OsmStore.CLS_GRASS
+                        for (p in parts(4)) ways.add(OsmStore.makeWay(base + seq++, c, 0, "", p))
                     }
                     "landuse" -> if (f.type == 3) {
                         val c = when (cls) {
                             "residential", "commercial", "retail" -> OsmStore.CLS_BLOCK
-                            "pitch", "playground", "cemetery" -> OsmStore.CLS_PARK
+                            "pitch", "playground", "cemetery" -> OsmStore.CLS_GRASS
                             else -> null
                         } ?: continue
                         for (p in parts(4)) ways.add(OsmStore.makeWay(base + seq++, c, 0, "", p))

@@ -101,7 +101,13 @@ class MainActivity : AppCompatActivity() {
         card = findViewById(R.id.card)
         status.text = NavService.statusText
         findViewById<View>(R.id.settings).setOnClickListener { showKeys() }
+        findViewById<View>(R.id.settings).setOnLongClickListener {
+            askDevMode()
+            true
+        }
+        applyDevMode()
         findViewById<View>(R.id.chip).setOnClickListener { connectBoard() }
+        findViewById<View>(R.id.weather).setOnClickListener { showWeather() }
         findViewById<View>(R.id.start).setOnClickListener { startNav() }
         findViewById<View>(R.id.simulate).setOnClickListener { startSim() }
         findViewById<View>(R.id.stop).setOnClickListener { stopNav() }
@@ -128,6 +134,10 @@ class MainActivity : AppCompatActivity() {
             }
         })
         card.post { placeLocate() }
+        /* 底部卡片高度会随导航、调试信息变化，定位按钮和高德标志要跟着挪 */
+        card.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (bottom - top != oldBottom - oldTop) card.post { placeLocate() }
+        }
         if (Prefs.privacyOk(this)) bootMap() else askPrivacy()
     }
 
@@ -178,9 +188,7 @@ class MainActivity : AppCompatActivity() {
             val at = poi.coordinate
             pickDestination(at.longitude, at.latitude, poi.name)
         }
-        card.post {
-            map.uiSettings.setLogoBottomMargin(card.height + dp(8))
-        }
+        card.post { placeLocate() }
         if (key.isEmpty()) meta.text = "点右上角填写地图 Key 后才能看到地图"
         if (ensurePerms()) startLocation()
     }
@@ -406,6 +414,7 @@ class MainActivity : AppCompatActivity() {
             map.moveCamera(CameraUpdateFactory.newLatLng(pos))
         }
         if (first && !destLng.isNaN() && activeRoute == null) previewRoute()
+        refreshWeather(false)
         refreshRouteLine(false)
     }
 
@@ -479,6 +488,27 @@ class MainActivity : AppCompatActivity() {
         status.text = "已结束"
     }
 
+    private var weatherAskAt = 0L
+
+    private fun refreshWeather(force: Boolean) {
+        val at = myGcj ?: return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force && now - weatherAskAt < 30_000) return
+        weatherAskAt = now
+        val key = Prefs.amapKey(this)
+        scope.launch(Dispatchers.IO) { Weather.refresh(at.lat, at.lng, key, force) }
+    }
+
+    private fun showWeather() {
+        val f = NavState.weather ?: return
+        AlertDialog.Builder(this)
+            .setTitle("天气预报")
+            .setMessage(Weather.detail(f))
+            .setPositiveButton("好", null)
+            .setNeutralButton("刷新") { _, _ -> refreshWeather(true) }
+            .show()
+    }
+
     private fun showKeys() {
         startActivity(Intent(this, SettingsActivity::class.java))
     }
@@ -487,7 +517,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderState() {
         val s = NavState
-        status.text = listOf(s.bleText, s.navText, s.tilesText).filter { it.isNotBlank() }.joinToString("\n")
+        val wx = findViewById<TextView>(R.id.weather)
+        val f = s.weather
+        if (f != null) {
+            wx.text = "${f.short()} · ${f.outlook()}"
+            wx.visibility = View.VISIBLE
+        } else {
+            wx.visibility = View.GONE
+        }
+        val wxErr = Weather.error().let { if (it.isNotBlank()) "天气：$it" else "" }
+        val lines = if (devMode) listOf(s.bleText, s.navText, s.tilesText, wxErr) else listOf(s.navText.ifBlank { s.bleText })
+        status.text = lines.filter { it.isNotBlank() }.joinToString("\n")
         val chipText = findViewById<TextView>(R.id.chipText)
         val dot = findViewById<View>(R.id.chipDot)
         chipText.text = when {
@@ -512,7 +552,7 @@ class MainActivity : AppCompatActivity() {
         }
         val info = findViewById<TextView>(R.id.mapInfo)
         info.text = s.mapText
-        info.visibility = if (s.mapText.isNotBlank() && NavService.running) View.VISIBLE else View.GONE
+        info.visibility = if (devMode && s.mapText.isNotBlank() && NavService.running) View.VISIBLE else View.GONE
         val row = findViewById<View>(R.id.navRow)
         row.visibility = if (s.hasRoute && NavService.running) View.VISIBLE else View.GONE
         if (s.hasRoute) {
@@ -553,8 +593,64 @@ class MainActivity : AppCompatActivity() {
 
     private fun placeLocate() {
         val lp = locate.layoutParams as FrameLayout.LayoutParams
-        lp.bottomMargin = card.height + dp(16)
-        locate.layoutParams = lp
+        if (lp.bottomMargin != card.height + dp(16)) {
+            lp.bottomMargin = card.height + dp(16)
+            locate.layoutParams = lp
+        }
+        aMap?.uiSettings?.setLogoBottomMargin(card.height + dp(8))
+    }
+
+    private var devMode = false
+
+    /** 长按设置按钮，输入密码进出开发者模式；开发者模式才显示下载、传输等调试信息。 */
+    private fun askDevMode() {
+        if (devMode) {
+            AlertDialog.Builder(this)
+                .setTitle("开发者模式")
+                .setMessage("退出开发者模式，隐藏调试信息？")
+                .setPositiveButton("退出") { _, _ -> setDev(false) }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+        val input = EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            hint = "密码"
+        }
+        val box = FrameLayout(this).apply {
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("进入开发者模式")
+            .setView(box)
+            .setPositiveButton("确定") { _, _ ->
+                if (input.text.toString() == "0614") setDev(true)
+                else android.widget.Toast.makeText(this, "密码不对", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun setDev(on: Boolean) {
+        Prefs.setDevMode(this, on)
+        applyDevMode()
+        android.widget.Toast.makeText(this, if (on) "已进入开发者模式" else "已退出开发者模式", android.widget.Toast.LENGTH_SHORT).show()
+        renderState()
+    }
+
+    private fun applyDevMode() {
+        devMode = Prefs.devMode(this)
+        if (devMode) {
+            status.maxLines = 6
+            status.ellipsize = null
+            status.movementMethod = android.text.method.ScrollingMovementMethod()
+        } else {
+            status.movementMethod = null
+            status.maxLines = 1
+            status.ellipsize = android.text.TextUtils.TruncateAt.END
+            status.scrollTo(0, 0)
+        }
     }
 
     private fun ensurePerms(): Boolean {

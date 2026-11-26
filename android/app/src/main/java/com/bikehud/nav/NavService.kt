@@ -25,6 +25,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.concurrent.CopyOnWriteArraySet
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -55,6 +57,7 @@ object NavState {
     @Volatile var limit = 0
     @Volatile var camDist = -1
     @Volatile var settingsSeq = 0
+    @Volatile var weather: Forecast? = null
 
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val main = Handler(Looper.getMainLooper())
@@ -94,6 +97,11 @@ class NavService : Service() {
     @Volatile private var simAlong = 0.0
     @Volatile private var simPoint: LatLng? = null
     @Volatile private var riderAlong = 0.0
+    private var snapAlong = -1.0
+    private var snapEpoch = -1
+    private var shownBearing = -1.0
+    private var weatherTryAt = 0L
+    @Volatile private var weatherSentAt = 0L
     private var simPosted = -1
     private var replanAt = 0L
     private var prevLoc: Location? = null
@@ -108,6 +116,7 @@ class NavService : Service() {
     private var mapFails = 0
     private var prefetchAt = 0L
     private var prefetchEpoch = -1
+    private var routeFetchAt = 0L
     private var featureAt = 0L
     private var uiAt = 0L
     private var nightAt = 0L
@@ -208,6 +217,7 @@ class NavService : Service() {
     private fun onReady() {
         NavState.connected = true
         mapForce = true
+        weatherSentAt = 0L
         mapFails = 0
         ble.safeMode = false
         scope.launch {
@@ -302,7 +312,9 @@ class NavService : Service() {
                 speedKmh = meters / dt * 3.6
             }
         }
-        if (loc.hasBearing() && loc.provider == LocationManager.GPS_PROVIDER && (!loc.hasSpeed() || loc.speed > 0.8f)) {
+        /* 慢速或方向精度差时 GPS 方向基本是噪声，不采用 */
+        val bearingOk = Build.VERSION.SDK_INT < 26 || !loc.hasBearingAccuracy() || loc.bearingAccuracyDegrees <= 35f
+        if (loc.hasBearing() && loc.provider == LocationManager.GPS_PROVIDER && loc.hasSpeed() && loc.speed > 2.0f && bearingOk) {
             bearing = loc.bearing.toDouble()
         }
         prevLoc = loc
@@ -343,12 +355,14 @@ class NavService : Service() {
         val ride = route
         val progress = ride?.progress(here.lng, here.lat)
         riderAlong = progress?.along ?: 0.0
+        val shown = steady(here, ride, progress)
         if (ble.ready.get() && ble.mtu >= Proto.NAV_LEN + 3) {
             try {
-                sendNav(here, loc, ride, progress)
+                sendNav(shown, loc, ride, progress)
             } catch (_: Exception) {
             }
         }
+        maybeWeather(now, here)
         maybeFeatures(now)
         maybePrefetch(now, here)
         updateDownload(here)
@@ -357,6 +371,64 @@ class NavService : Service() {
             uiAt = now
             NavState.tilesText = tilesLine()
             NavState.changed()
+        }
+    }
+
+    /**
+     * 码表上显示的位置和朝向。手机揣在兜里时 GPS 方向会跟着身体晃，所以：
+     * 在路线上就把位置贴到路线上、朝向取前方一小段路线的走向，进度只进不退；
+     * 不在路线上才用 GPS 方向。最后再做一次圆周平滑，慢速时保持不动。
+     */
+    private fun steady(here: LatLng, ride: RideRoute?, progress: Progress?): LatLng {
+        var point = here
+        var target = bearing
+        if (ride != null && progress != null && progress.offRouteM < 25.0) {
+            var along = progress.along
+            if (snapEpoch == routeEpoch && snapAlong >= 0 && along < snapAlong && snapAlong - along < 20.0) {
+                along = snapAlong
+            }
+            snapAlong = along
+            snapEpoch = routeEpoch
+            if (!simulating) point = ride.pose(along).first
+            val a = ride.pose((along - 4.0).coerceAtLeast(0.0)).first
+            val b = ride.pose((along + 14.0).coerceAtMost(ride.distanceM)).first
+            val de = (b.lng - a.lng) * cos(Math.toRadians(a.lat))
+            val dn = b.lat - a.lat
+            if (de * de + dn * dn > 1e-12) target = (Math.toDegrees(atan2(de, dn)) + 360.0) % 360.0
+        } else {
+            snapAlong = -1.0
+        }
+        val prev = shownBearing
+        shownBearing = when {
+            prev < 0 -> target
+            speedKmh < 3.0 && !simulating -> prev
+            else -> {
+                var d = (target - prev + 540.0) % 360.0 - 180.0
+                if (abs(d) < 2.0) d = 0.0
+                (prev + d * 0.35 + 360.0) % 360.0
+            }
+        }
+        return point
+    }
+
+    /** 天气过期就后台刷新；有新数据或隔 10 分钟发一次给码表。 */
+    private fun maybeWeather(now: Long, here: LatLng) {
+        if (now - weatherTryAt > 30_000) {
+            weatherTryAt = now
+            val key = Prefs.amapKey(this)
+            scope.launch(Dispatchers.IO) {
+                if (Weather.refresh(here.lat, here.lng, key)) weatherSentAt = 0L
+            }
+        }
+        val f = NavState.weather ?: return
+        if (!ble.ready.get() || now - weatherSentAt < 10 * 60_000L) return
+        weatherSentAt = now
+        scope.launch {
+            try {
+                ble.write(Proto.weather(f), true)
+            } catch (_: Exception) {
+                weatherSentAt = 0L
+            }
         }
     }
 
@@ -464,7 +536,7 @@ class NavService : Service() {
         val cal = Calendar.getInstance()
         val nav = Proto.Nav(
             speedX10 = (speedKmh * 10).roundToInt().coerceIn(0, 3000),
-            bearingX10 = (bearing * 10).roundToInt().coerceIn(0, 3599),
+            bearingX10 = ((if (shownBearing >= 0) shownBearing else bearing) * 10).roundToInt().coerceIn(0, 3599),
             distTurnM = (progress?.distTurn ?: 0.0).roundToInt().coerceAtLeast(0),
             remainM = remain.roundToInt().coerceAtLeast(0),
             etaMin = eta.coerceAtLeast(0),
@@ -524,30 +596,46 @@ class NavService : Service() {
         }
     }
 
-    /** 沿路线往前 6 公里的瓦片提前下载；新路线立刻触发。 */
+    /**
+     * 沿路线往前 6 公里的瓦片（含高德点）提前下载；新路线立刻触发。
+     * 整条路线的路网在新路线时排进最低一层，趁信号好先下完，长途骑到半路没网也不会空。
+     */
     private fun maybePrefetch(now: Long, here: LatLng) {
         val ride = route
         val amapKey = if (Prefs.amapPoi(this)) Prefs.amapKey(this) else ""
         if (ride == null) {
             if (now - prefetchAt > 20000) {
                 prefetchAt = now
-                OsmStore.ensure(OsmStore.keysFor(here, 1800.0), amapKey)
+                OsmStore.ensure(OsmStore.keysFor(here, 1800.0), amapKey, OsmStore.TIER_AHEAD)
             }
             return
         }
-        if (prefetchEpoch == routeEpoch && now - prefetchAt < 20000) return
+        val fresh = prefetchEpoch != routeEpoch
+        if (!fresh && now - prefetchAt < 8000) return
         prefetchEpoch = routeEpoch
         prefetchAt = now
         val keys = LinkedHashSet<Long>()
         keys.addAll(OsmStore.keysFor(here, 1800.0))
-        val end = minOf(ride.distanceM, riderAlong + 6000.0)
+        val reach = (6000.0 + speedKmh / 3.6 * 60.0).coerceAtMost(15000.0)
+        val end = minOf(ride.distanceM, riderAlong + reach)
         var d = riderAlong
         while (d <= end) {
             keys.addAll(OsmStore.keysFor(ride.pose(d).first, 500.0))
             d += 400.0
         }
-        keys.addAll(OsmStore.keysFor(ride.points.last(), 900.0))
-        OsmStore.ensure(keys.toList(), amapKey)
+        if (ride.distanceM - riderAlong < reach + 2000.0) keys.addAll(OsmStore.keysFor(ride.points.last(), 900.0))
+        OsmStore.ensure(keys.toList(), amapKey, OsmStore.TIER_AHEAD)
+        if (fresh || now - routeFetchAt > 120_000L) {
+            routeFetchAt = now
+            val all = LinkedHashSet<Long>()
+            var s = riderAlong
+            while (s <= ride.distanceM) {
+                all.addAll(OsmStore.keysFor(ride.pose(s).first, 1200.0))
+                s += 800.0
+            }
+            all.addAll(OsmStore.keysFor(ride.points.last(), 1800.0))
+            OsmStore.ensure(all.take(600), "", OsmStore.TIER_ROUTE)
+        }
     }
 
     private fun frameCenter(here: LatLng): LatLng {
@@ -571,6 +659,7 @@ class NavService : Service() {
         OsmStore.ensure(keys, amapKey)
         var have = 0
         var need = 0
+        var busy = false
         for (k in keys) {
             need++
             if (OsmStore.has(k)) have++
@@ -578,8 +667,8 @@ class NavService : Service() {
                 need++
                 if (OsmStore.amap(k) != null) have++
             }
+            if (OsmStore.loading(k)) busy = true
         }
-        val busy = OsmStore.pending() > 0
         if (have >= need || !busy) {
             dlPct = 0xFF
             NavState.dlPct = -1
@@ -692,12 +781,10 @@ class NavService : Service() {
 
     private fun tilesLine(): String {
         val err = OsmStore.lastError
-        val base = when {
-            NavState.dlText.isNotBlank() -> NavState.dlText
-            err.isNotBlank() -> "路网：$err"
-            else -> ""
-        }
-        val lines = arrayListOf(base)
+        val lines = arrayListOf(NavState.dlText)
+        if (err.isNotBlank()) lines.add("路网：$err（自动重试）")
+        val queued = OsmStore.pending()
+        if (queued > 0) lines.add("后台缓存路线地图，剩 $queued 块")
         features?.let { f ->
             val total = f.drive.sumOf { it.lights }
             lines.add(if (driveError.isNotBlank()) "红绿灯：$driveError" else "路线红绿灯 ${f.lights.size}（高德计 $total）")

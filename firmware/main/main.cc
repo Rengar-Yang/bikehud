@@ -66,7 +66,7 @@ static adc_oneshot_unit_handle_t adc;
 static uint16_t *fbs[2];
 static lv_image_dsc_t dscs[2];
 static int back = 0;
-static vec_geom_t *geom;
+static const vec_geom_t *geom;
 static uint32_t geom_ver = 0;
 static bool have_geom = false;
 
@@ -90,6 +90,7 @@ static lv_obj_t *dash_arc;
 static lv_obj_t *dash_speed;
 static lv_obj_t *dash_max;
 static lv_obj_t *dash_nav;
+static lv_obj_t *dash_wx;
 static lv_obj_t *dash_clock;
 static lv_obj_t *dash_batt;
 static lv_obj_t *dash_val[3];
@@ -108,6 +109,8 @@ static float disp_n = 0.0f;
 static float disp_b = 0.0f;
 static float disp_scale = 1.0f;
 static bool pose_snap = true;
+/* 第三人称的进度，只在完全倾斜后推进；退出时先收回第三人称再放平 */
+static float chase_lin = 0.0f;
 
 /* 里程统计 */
 static double trip_m = 0.0;
@@ -118,6 +121,30 @@ static void toast(const char *text)
 {
     snprintf(toast_text, sizeof(toast_text), "%s", text);
     toast_until = esp_timer_get_time() + 1300000;
+}
+
+static const char *wx_name(uint8_t kind)
+{
+    static const char *const names[] = {"", "晴", "多云", "阴", "雾", "小雨", "中雨", "大雨", "雷阵雨", "雪"};
+    return kind < sizeof(names) / sizeof(names[0]) ? names[kind] : "";
+}
+
+/* 骑车最关心的是会不会淋雨：正在下、几小时后下、还是半天都不下 */
+static void wx_outlook(const nav_view_t *nav, char *buf, size_t n)
+{
+    if (nav->wx_rain_in == 0) {
+        snprintf(buf, n, "%s中 注意路滑", nav->wx_kind >= WX_RAIN_S ? wx_name(nav->wx_kind) : "下雨");
+    } else if (nav->wx_rain_in == 0xFE) {
+        snprintf(buf, n, "今天有雨 %d~%d°", nav->wx_tmin, nav->wx_tmax);
+    } else if (nav->wx_rain_in <= 12) {
+        if (nav->wx_rain_in <= 3 && nav->wx_pop > 0) {
+            snprintf(buf, n, "约%u小时后有雨 %u%%", nav->wx_rain_in, nav->wx_pop);
+        } else {
+            snprintf(buf, n, "约%u小时后有雨", nav->wx_rain_in);
+        }
+    } else {
+        snprintf(buf, n, "12小时无雨 %d~%d°", nav->wx_tmin, nav->wx_tmax);
+    }
 }
 
 static void battery_read(void)
@@ -476,6 +503,7 @@ static void apply_ui_theme(bool night)
     bg_color(dash, ui->bg);
     text_color(dash_clock, ui->text);
     text_color(dash_batt, ui->sub);
+    text_color(dash_wx, ui->sub);
     lv_obj_set_style_arc_color(dash_arc, lv_color_hex(ui->track), LV_PART_MAIN);
     text_color(dash_speed, ui->text);
     text_color(dash_unit, ui->sub);
@@ -509,6 +537,8 @@ static void build_dash(lv_obj_t *scr)
     lv_obj_set_pos(dash_clock, 12, 8);
     dash_batt = make_label(dash, &lv_font_montserrat_14, 0xC8CED8);
     lv_obj_align(dash_batt, LV_ALIGN_TOP_RIGHT, -12, 12);
+    dash_wx = make_label(dash, &font_puhui_16_4, 0xC8CED8);
+    lv_obj_align(dash_wx, LV_ALIGN_TOP_MID, 0, 10);
 
     dash_arc = lv_arc_create(dash);
     lv_obj_set_size(dash_arc, 176, 176);
@@ -529,6 +559,9 @@ static void build_dash(lv_obj_t *scr)
     lv_label_set_text(dash_unit, "km/h");
     lv_obj_align(dash_unit, LV_ALIGN_TOP_MID, 0, 126);
     dash_max = make_label(dash, &font_puhui_16_4, 0x9AA3B2);
+    lv_obj_set_width(dash_max, 150);
+    lv_obj_set_style_text_align(dash_max, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(dash_max, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_align(dash_max, LV_ALIGN_TOP_MID, 0, 146);
     dash_nav = make_label(dash, &font_puhui_16_4, 0xFF6FB5);
     lv_obj_set_width(dash_nav, 150);
@@ -784,16 +817,32 @@ static void update_menu(void)
 
 /* ---------- 输入处理 ---------- */
 
+/* 2.5D 下放大到这个缩放（×64）以上进入第三人称 */
+#define CHASE_ZOOM 176
+
+static bool chase_wanted(void)
+{
+    return settings_get(SET_VIEW) != 0 && settings_get(SET_ZOOM) >= CHASE_ZOOM;
+}
+
 static void zoom_by(float factor)
 {
+    bool was = chase_wanted();
     int z = (int)lroundf(settings_get(SET_ZOOM) * factor);
     if (z == settings_get(SET_ZOOM)) {
         z += factor > 1.0f ? 1 : -1;
     }
     settings_set(SET_ZOOM, (uint8_t)(z < 24 ? 24 : (z > 192 ? 192 : z)));
-    char buf[24];
-    snprintf(buf, sizeof(buf), "缩放 %.1f×", settings_get(SET_ZOOM) / 64.0f);
-    toast(buf);
+    bool now = chase_wanted();
+    if (now && !was) {
+        toast("第三人称视角");
+    } else if (was && !now) {
+        toast("退出第三人称");
+    } else if (!now) {
+        char buf[24];
+        snprintf(buf, sizeof(buf), "缩放 %.1f×", settings_get(SET_ZOOM) / 64.0f);
+        toast(buf);
+    }
 }
 
 static void handle_events(void)
@@ -912,6 +961,7 @@ typedef struct {
     bool show_cam;
     bool show_limit;
     bool over_limit;
+    bool game; /* 第三人称的游戏式布局 */
 } hud_flags_t;
 
 static void update_pose(const nav_view_t *nav, float speed)
@@ -932,7 +982,7 @@ static void update_pose(const nav_view_t *nav, float speed)
         }
         dt += settings_get(SET_LEAD) / 10.0f;
         float d = speed / 3.6f * dt;
-        float br = bearing * (float)M_PI / 180.0f;
+        float br = (pose_snap ? bearing : disp_b) * (float)M_PI / 180.0f;
         te += d * sinf(br);
         tn += d * cosf(br);
     }
@@ -946,8 +996,11 @@ static void update_pose(const nav_view_t *nav, float speed)
     } else {
         disp_e += ex * 0.45f;
         disp_n += ny * 0.45f;
-        if (speed > 2.0f) {
-            disp_b += wrap180(bearing - disp_b) * 0.3f;
+        float turn = wrap180(bearing - disp_b);
+        /* 手机在兜里时朝向会小幅来回摆：小于死区的变化不理会，低速不转 */
+        if (speed > 4.0f && fabsf(turn) > 2.5f) {
+            /* 第三人称时视野贴地，朝向抖一点整个画面都在晃，转得更柔 */
+            disp_b += turn * (0.2f - 0.1f * chase_lin);
             if (disp_b < 0.0f) {
                 disp_b += 360.0f;
             } else if (disp_b >= 360.0f) {
@@ -985,71 +1038,228 @@ static int cam_chip_x(const hud_flags_t *hf)
 /* 视角切换的进度，0 平面 1 倾斜；线性推进，显示时再做缓动 */
 static float view_lin = -1.0f;
 
+static float ease(float t)
+{
+    return t * t * (3.0f - 2.0f * t);
+}
+
 static void update_view(float dt)
 {
     float target = settings_get(SET_VIEW) ? 1.0f : 0.0f;
+    bool want_chase = chase_wanted();
     if (view_lin < 0.0f) {
         view_lin = target;
+        chase_lin = want_chase ? 1.0f : 0.0f;
     }
-    float step = (dt > 0.1f ? 0.1f : dt) * 1.7f;
+    float t = dt > 0.1f ? 0.1f : dt;
+    if (!want_chase && chase_lin > 0.0f) {
+        chase_lin = chase_lin - t * 1.3f < 0.0f ? 0.0f : chase_lin - t * 1.3f;
+        return;
+    }
+    float step = t * 1.7f;
     if (view_lin < target) {
         view_lin = view_lin + step > target ? target : view_lin + step;
     } else if (view_lin > target) {
         view_lin = view_lin - step < target ? target : view_lin - step;
     }
+    if (want_chase && view_lin >= 1.0f) {
+        chase_lin = chase_lin + t * 1.1f > 1.0f ? 1.0f : chase_lin + t * 1.1f;
+    }
 }
 
-static void render_map_page(const hud_flags_t *hf, const palette_t *pal, map_label_t *labels, int *nlabels)
+static void render_map_page(const nav_view_t *nav, const hud_flags_t *hf, const palette_t *pal,
+                            map_label_t *labels, int *nlabels)
 {
     bool heading_up = settings_get(SET_ORIENT) == 0;
-    float tilt = view_lin * view_lin * (3.0f - 2.0f * view_lin);
+    float tilt = ease(view_lin);
+    float chase = ease(chase_lin);
     map_view_t v = {};
     v.east = disp_e;
     v.north = disp_n;
-    v.rot_deg = heading_up ? disp_b : 0.0f;
-    v.arrow_deg = heading_up ? 0.0f : disp_b;
-    v.mpp = 1.55f / disp_scale / (1.0f + 0.35f * tilt);
+    /* 第三人称总是车头朝上 */
+    float rot = heading_up ? disp_b : 0.0f;
+    v.rot_deg = rot + wrap180(disp_b - rot) * chase;
+    v.arrow_deg = wrap180(disp_b - v.rot_deg);
+    float mpp = 1.55f / disp_scale / (1.0f + 0.35f * tilt);
+    v.mpp = mpp * powf(rd_chase_mpp() / mpp, chase);
     v.tilt = tilt;
+    v.chase = chase;
+    v.turn_m = hf->show_turn ? (float)nav->dist_turn_m : -1.0f;
+    v.anim = (float)fmod((double)esp_timer_get_time() / 1e6, 1000.0);
     v.cx = VIEW_W / 2;
     int cy_flat = heading_up ? 146 : 124;
-    v.cy = (int)lroundf((float)cy_flat + (176.0f - (float)cy_flat) * tilt);
+    float cy = (float)cy_flat + (176.0f - (float)cy_flat) * tilt;
+    v.cy = (int)lroundf(cy + (184.0f - cy) * chase);
     v.clean = settings_get(SET_CLEAN) != 0;
     v.erase_walked = settings_get(SET_WALKED) != 0;
     v.show_names = settings_get(SET_NAMES) != 0;
 
-    rect_t avoid[8];
+    rect_t avoid[10];
     int na = 0;
-    avoid[na++] = {76, 2, 164, 64};
-    avoid[na++] = {6, 6, 66, 30};
-    avoid[na++] = {4, 190, 236, 238};
-    avoid[na++] = {8, 36, 32, 60};
-    if (hf->show_turn) {
-        int tx = turn_card_x(hf);
-        avoid[na++] = {(int16_t)tx, 62, (int16_t)(tx + 68), 152};
-    }
-    if (hf->show_limit) {
-        avoid[na++] = {188, 6, 236, 54};
-    }
-    if (hf->show_light) {
-        avoid[na++] = {6, 162, 96, 188};
-    }
-    if (hf->show_cam) {
-        int cx = cam_chip_x(hf);
-        avoid[na++] = {(int16_t)cx, 136, (int16_t)(cx + 104), 160};
+    if (hf->game) {
+        avoid[na++] = {22, 2, 218, 22};
+        avoid[na++] = {4, 200, 150, 236};
+        avoid[na++] = {156, 156, 236, 236};
+        avoid[na++] = {208, 24, 236, 40};
+        if (hf->show_turn) {
+            avoid[na++] = {4, 26, 154, 74};
+        }
+        if (hf->show_light) {
+            avoid[na++] = {4, 78, 94, 102};
+        }
+        if (hf->show_cam) {
+            avoid[na++] = {4, 104, 108, 128};
+        }
+        if (hf->show_limit) {
+            avoid[na++] = {200, 128, 236, 160};
+        }
+    } else {
+        avoid[na++] = {76, 2, 164, 64};
+        avoid[na++] = {6, 6, 66, 30};
+        avoid[na++] = {4, 190, 236, 238};
+        avoid[na++] = {8, 36, 32, 60};
+        if (hf->show_turn) {
+            int tx = turn_card_x(hf);
+            avoid[na++] = {(int16_t)tx, 62, (int16_t)(tx + 68), 152};
+        }
+        if (hf->show_limit) {
+            avoid[na++] = {188, 6, 236, 54};
+        }
+        if (hf->show_light) {
+            avoid[na++] = {6, 162, 96, 188};
+        }
+        if (hf->show_cam) {
+            int cx = cam_chip_x(hf);
+            avoid[na++] = {(int16_t)cx, 136, (int16_t)(cx + 104), 160};
+        }
     }
 
     *nlabels = 0;
     rd_bind(fbs[back]);
     if (have_geom) {
         rd_map(geom, &v, avoid, na, labels, nlabels);
-        rd_my_arrow(v.cx, v.cy, v.arrow_deg);
+        if (chase > 0.5f) {
+            rd_player(&v);
+        } else {
+            rd_my_arrow(v.cx, v.cy, v.arrow_deg);
+        }
     } else {
         rd_fill(pal->dark ? pal->ground : rd_rgb(40, 46, 58));
     }
 }
 
-static void draw_hud(const nav_view_t *nav, const hud_flags_t *hf, const palette_t *pal, int map_pct)
+/* ---------- 第三人称的游戏式 HUD ---------- */
+
+/* 顶部的罗盘条，橙色菱形是下一个路口的方向 */
+static void draw_compass_strip(const palette_t *pal)
 {
+    const int cx = 120;
+    const float px_per_deg = 1.6f;
+    rd_panel(22, 2, 196, 20, 8, pal->panel, pal->panel_alpha);
+    uint16_t dim = rd_rgb(150, 158, 172);
+    uint16_t hi = rd_rgb(248, 248, 250);
+    int first = (int)floorf((disp_b - 62.0f) / 15.0f);
+    for (int i = first; i * 15 <= disp_b + 62.0f; i++) {
+        int a = ((i * 15) % 360 + 360) % 360;
+        float rel = wrap180((float)a - disp_b);
+        int x = cx + (int)lroundf(rel * px_per_deg);
+        if (x < 26 || x > 214) {
+            continue;
+        }
+        if (a % 90 == 0) {
+            static const char kDir[4] = {'N', 'E', 'S', 'W'};
+            uint16_t c = a == 0 ? rd_rgb(255, 90, 80) : hi;
+            rd_letter(x - 3, 6, kDir[a / 90], 2, c);
+        } else if (a % 45 == 0) {
+            rd_rect(x, 9, 2, 8, hi);
+        } else {
+            rd_rect(x, 13, 1, 4, dim);
+        }
+    }
+    rd_tri(cx - 5, 22, cx + 5, 22, cx, 16, pal->panel_hi);
+    float te;
+    float tn;
+    if (rd_turn_point(&te, &tn)) {
+        float bearing = atan2f(te - disp_e, tn - disp_n) * 180.0f / (float)M_PI;
+        float rel = wrap180(bearing - disp_b);
+        rel = rel < -58.0f ? -58.0f : (rel > 58.0f ? 58.0f : rel);
+        int x = cx + (int)lroundf(rel * px_per_deg);
+        rd_tri(x - 5, 12, x + 5, 12, x, 5, pal->panel_hi);
+        rd_tri(x - 5, 12, x + 5, 12, x, 19, pal->panel_hi);
+    }
+}
+
+/* 右下角的速度表：刻度圈随速度点亮，超过 25 变黄、35 变红 */
+static void draw_speed_gauge(const hud_flags_t *hf, const palette_t *pal, float speed)
+{
+    const int cx = 196;
+    const int cy = 196;
+    const int r = 39;
+    const int ticks = 24;
+    rd_panel(cx - r - 1, cy - r - 1, 2 * r + 2, 2 * r + 2, r + 1, pal->panel, pal->panel_alpha);
+    int lit = (int)lroundf(speed / 50.0f * ticks);
+    for (int i = 0; i < ticks; i++) {
+        float a = (135.0f + 270.0f * (float)i / (float)(ticks - 1)) * (float)M_PI / 180.0f;
+        float ca = cosf(a);
+        float sa = sinf(a);
+        uint16_t c;
+        if (i >= lit) {
+            c = rd_rgb(70, 76, 90);
+        } else if (hf->over_limit || i >= ticks * 7 / 10) {
+            c = rd_rgb(255, 80, 80);
+        } else if (i >= ticks / 2) {
+            c = rd_rgb(255, 176, 32);
+        } else {
+            c = rd_rgb(56, 216, 116);
+        }
+        rd_line(cx + (int)lroundf(ca * (r - 10)), cy + (int)lroundf(sa * (r - 10)), cx + (int)lroundf(ca * (r - 3)),
+                cy + (int)lroundf(sa * (r - 3)), 3, c);
+    }
+    if (hf->show_limit) {
+        rd_limit_sign(218, 144, 15);
+    }
+}
+
+static void draw_hud_game(const nav_view_t *nav, const hud_flags_t *hf, const palette_t *pal, int map_pct,
+                          float speed)
+{
+    draw_compass_strip(pal);
+    rd_battery(210, 26, battery_pct, charging, rd_rgb(240, 242, 246));
+    if (hf->show_turn) {
+        uint16_t bg = hf->turn_close ? pal->panel_hi : pal->panel;
+        rd_panel(4, 26, 150, 48, 10, bg, hf->turn_close ? 235 : pal->panel_alpha);
+        rd_rect(9, 32, 3, 36, hf->turn_close ? rd_rgb(255, 255, 255) : pal->panel_hi);
+        rd_turn_icon(33, 50, 34, nav->maneuver, rd_rgb(255, 255, 255));
+    }
+    if (hf->show_light) {
+        rd_panel(4, 78, 90, 24, 10, pal->panel, pal->panel_alpha);
+        rd_poi_icon(14, 90, POI_LIGHT, 0, false);
+    }
+    if (hf->show_cam) {
+        rd_panel(4, 104, 104, 24, 10, rd_rgb(200, 30, 40), 230);
+        rd_poi_icon(15, 116, POI_CAMERA, 0, false);
+    }
+    rd_panel(4, 200, 146, 36, 10, pal->panel, pal->panel_alpha);
+    if (hf->route && nav->progress_pm != NAV_NONE16) {
+        int w = 134 * nav->progress_pm / 1000;
+        rd_rect(10, 226, 134, 5, rd_rgb(60, 66, 80));
+        rd_rect(10, 226, w, 5, pal->route);
+        rd_rect(10 + w - 1, 224, 3, 9, rd_rgb(255, 255, 255));
+    }
+    draw_speed_gauge(hf, pal, speed);
+    if (map_pct >= 0 && have_geom) {
+        rd_rect(0, 0, VIEW_W * map_pct / 100, 2, rd_rgb(60, 200, 255));
+    } else if (nav->dl_pct >= 0 && have_geom) {
+        rd_rect(0, 0, VIEW_W * nav->dl_pct / 100, 2, rd_rgb(255, 170, 40));
+    }
+}
+
+static void draw_hud(const nav_view_t *nav, const hud_flags_t *hf, const palette_t *pal, int map_pct, float speed)
+{
+    if (hf->game) {
+        draw_hud_game(nav, hf, pal, map_pct, speed);
+        return;
+    }
     rd_panel(76, 2, 88, 62, 16, pal->panel, pal->panel_alpha);
     rd_panel(6, 6, 60, 24, 9, pal->panel, pal->panel_alpha);
     rd_battery(12, 12, battery_pct, charging, rd_rgb(240, 242, 246));
@@ -1101,11 +1311,46 @@ static void update_map_labels(const nav_view_t *nav, const hud_flags_t *hf, cons
     char buf[96];
     char a[24];
     char b[24];
+    bool game = hf->game;
+
+    /* 两套布局：普通地图和第三人称的游戏式 HUD */
+    lv_obj_set_pos(lbl_speed, game ? 154 : 78, game ? 173 : 5);
+    lv_obj_set_pos(lbl_unit, game ? 154 : 78, game ? 213 : 46);
+    lv_obj_set_pos(lbl_limit, game ? 198 : 192, game ? 134 : 20);
+    lv_obj_set_pos(lbl_light, game ? 24 : 26, game ? 81 : 166);
+    if (game) {
+        lv_obj_set_width(lbl_turn, 96);
+        lv_obj_set_style_text_align(lbl_turn, LV_TEXT_ALIGN_LEFT, 0);
+        lv_obj_set_pos(lbl_line1, 10, 202);
+        lv_obj_set_width(lbl_line1, 138);
+        if (hf->show_turn) {
+            lv_obj_set_pos(lbl_line2, 56, 51);
+            lv_obj_set_width(lbl_line2, 94);
+        } else {
+            lv_obj_set_pos(lbl_line2, 10, 218);
+            lv_obj_set_width(lbl_line2, 138);
+        }
+    } else {
+        lv_obj_set_width(lbl_turn, 64);
+        lv_obj_set_style_text_align(lbl_turn, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_pos(lbl_line1, 14, 195);
+        lv_obj_set_width(lbl_line1, 212);
+        lv_obj_set_pos(lbl_line2, 14, 214);
+        lv_obj_set_width(lbl_line2, 212);
+    }
+    /* 改样式会让滚动字幕从头开始，只在颜色真的变了时才设 */
+    static uint32_t line2_color = 0;
+    uint32_t want_color = game && hf->show_turn ? 0xFFFFFF : 0xC8CED8;
+    if (want_color != line2_color) {
+        line2_color = want_color;
+        text_color(lbl_line2, want_color);
+    }
 
     snprintf(buf, sizeof(buf), "%.0f", nav->fresh ? speed : 0.0f);
     set_text(lbl_speed, buf);
     lv_obj_set_style_text_color(lbl_speed, lv_color_hex(hf->over_limit ? 0xFF4D4D : 0xFFFFFF), 0);
 
+    show(lbl_batt, !game);
     if (battery_pct < 0) {
         set_text(lbl_batt, "--");
     } else {
@@ -1123,7 +1368,11 @@ static void update_map_labels(const nav_view_t *nav, const hud_flags_t *hf, cons
     if (hf->show_turn) {
         fmt_m(a, sizeof(a), nav->dist_turn_m);
         set_text(lbl_turn, a);
-        lv_obj_set_pos(lbl_turn, turn_card_x(hf) + 2, 124);
+        if (game) {
+            lv_obj_set_pos(lbl_turn, 56, 28);
+        } else {
+            lv_obj_set_pos(lbl_turn, turn_card_x(hf) + 2, 124);
+        }
     }
 
     show(lbl_light, hf->show_light);
@@ -1141,7 +1390,11 @@ static void update_map_labels(const nav_view_t *nav, const hud_flags_t *hf, cons
         fmt_m(a, sizeof(a), nav->cam_dist);
         snprintf(buf, sizeof(buf), "电子眼 %s", a);
         set_text(lbl_cam, buf);
-        lv_obj_set_pos(lbl_cam, cam_chip_x(hf) + 22, 140);
+        if (game) {
+            lv_obj_set_pos(lbl_cam, 26, 107);
+        } else {
+            lv_obj_set_pos(lbl_cam, cam_chip_x(hf) + 22, 140);
+        }
     }
 
     char clock[8] = "";
@@ -1156,10 +1409,16 @@ static void update_map_labels(const nav_view_t *nav, const hud_flags_t *hf, cons
         set_text(lbl_line2, "手机端点开始导航或模拟");
     } else if (hf->route) {
         if (nav->flags & NAV_FLAG_OFFROUTE) {
-            set_text(lbl_line1, "已偏离路线 正在重新规划");
+            set_text(lbl_line1, game ? "偏离路线 重新规划" : "已偏离路线 正在重新规划");
         } else {
             fmt_m(a, sizeof(a), nav->remain_m);
-            if (nav->eta_min > 0 && clock[0]) {
+            if (game) {
+                if (nav->eta_min > 0) {
+                    snprintf(buf, sizeof(buf), "剩%s · %u分", a, nav->eta_min);
+                } else {
+                    snprintf(buf, sizeof(buf), "剩%s", a);
+                }
+            } else if (nav->eta_min > 0 && clock[0]) {
                 uint32_t arrive = (nav->clock_min + nav->eta_min) % 1440;
                 snprintf(buf, sizeof(buf), "剩%s · %u分 · %02lu:%02lu到", a, nav->eta_min,
                          (unsigned long)(arrive / 60), (unsigned long)(arrive % 60));
@@ -1175,7 +1434,11 @@ static void update_map_labels(const nav_view_t *nav, const hud_flags_t *hf, cons
         fmt_m(b, sizeof(b), (uint32_t)trip_m);
         snprintf(buf, sizeof(buf), "%s%s自由骑行", clock, clock[0] ? " · " : "");
         set_text(lbl_line1, buf);
-        snprintf(buf, sizeof(buf), "本次 %s  最高 %.0fkm/h", b, max_kmh);
+        if (game) {
+            snprintf(buf, sizeof(buf), "%s 最高%.0f", b, max_kmh);
+        } else {
+            snprintf(buf, sizeof(buf), "本次 %s  最高 %.0fkm/h", b, max_kmh);
+        }
         set_text(lbl_line2, buf);
     }
 
@@ -1226,8 +1489,19 @@ static void update_dash(const nav_view_t *nav, float speed)
     lv_arc_set_value(dash_arc, v > 50 ? 50 : v);
     uint32_t col = v >= 35 ? 0xFF5A5A : (v >= 25 ? 0xFFB020 : (ui_night_applied == 1 ? 0x38D874 : ui->accent));
     lv_obj_set_style_arc_color(dash_arc, lv_color_hex(col), LV_PART_INDICATOR);
-    snprintf(buf, sizeof(buf), "最高 %.0f", max_kmh);
-    set_text(dash_max, buf);
+    bool routing = (nav->flags & NAV_FLAG_ROUTE) && nav->fresh;
+    /* 导航时这一行放路名：只在换路时才变，滚动不会被打断 */
+    if (routing && nav->name[0]) {
+        set_text(dash_max, nav->name);
+    } else {
+        snprintf(buf, sizeof(buf), "最高 %.0f", max_kmh);
+        set_text(dash_max, buf);
+    }
+    if (nav->wx_ok) {
+        snprintf(buf, sizeof(buf), "%s %d°", wx_name(nav->wx_kind), nav->wx_temp);
+        set_text(dash_wx, buf);
+    }
+    show(dash_wx, nav->wx_ok);
     if (nav->clock_min != NAV_NONE16) {
         snprintf(buf, sizeof(buf), "%02u:%02u", nav->clock_min / 60, nav->clock_min % 60);
     } else {
@@ -1240,21 +1514,26 @@ static void update_dash(const nav_view_t *nav, float speed)
         snprintf(buf, sizeof(buf), "%s%d%%", charging ? LV_SYMBOL_CHARGE " " : "", battery_pct);
         set_text(dash_batt, buf);
     }
-    if ((nav->flags & NAV_FLAG_ROUTE) && nav->fresh) {
+    /* 这一行每秒都在变，必须短到不用滚动：滚动字幕每次换字都会从头开始，看起来就是在闪 */
+    if (routing) {
         char a[16];
-        char b[16];
         fmt_m(a, sizeof(a), nav->dist_turn_m);
-        fmt_m(b, sizeof(b), nav->remain_m);
         static const char *const turn[] = {"继续", "直行", "左转", "右转", "偏左", "偏右", "掉头", "到达", "出发"};
         const char *t = nav->maneuver <= 8 ? turn[nav->maneuver] : "继续";
-        snprintf(buf, sizeof(buf), "%s %s 后%s · 剩%s", a, nav->name, t, b);
+        snprintf(buf, sizeof(buf), "%s 后%s", a, t);
+        set_text(dash_nav, buf);
+    } else if (!nav->connected) {
+        set_text(dash_nav, "未连接手机");
+    } else if (nav->wx_ok) {
+        wx_outlook(nav, buf, sizeof(buf));
         set_text(dash_nav, buf);
     } else {
-        set_text(dash_nav, nav->connected ? "自由骑行" : "未连接手机");
+        set_text(dash_nav, "自由骑行");
     }
     char a[16];
-    fmt_m(a, sizeof(a), (uint32_t)trip_m);
+    fmt_m(a, sizeof(a), routing ? nav->remain_m : (uint32_t)trip_m);
     set_text(dash_val[0], a);
+    set_text(dash_cap[0], routing ? "剩余" : "里程");
     int mins = (int)(moving_s / 60.0);
     snprintf(buf, sizeof(buf), "%d:%02d", mins / 60, mins % 60);
     set_text(dash_val[1], buf);
@@ -1278,10 +1557,22 @@ static void ui_task(void *arg)
 
     nav_view_t nav;
     nav_copy_view(&nav);
-        if (geom != NULL && nav_copy_geom(geom, &geom_ver)) {
-            have_geom = true;
+        uint32_t ver = geom_ver;
+        geom = nav_geom_acquire(&ver);
+        have_geom = geom != NULL;
+        if (have_geom && ver != geom_ver) {
+            geom_ver = ver;
             pose_snap = true;
         }
+
+        /* 雨快来了或开始下时提醒一次 */
+        static uint8_t wx_seen = 0xFF;
+        uint8_t rain_in = nav.wx_ok ? nav.wx_rain_in : 0xFF;
+        if (rain_in <= 1 && wx_seen > 1) {
+            toast(rain_in == 0 ? "开始下雨 注意路滑" : "约1小时后有雨");
+            toast_until = esp_timer_get_time() + 5000000;
+        }
+        wx_seen = rain_in;
 
         float speed = nav.fresh ? nav.speed_kmh : 0.0f;
         if (nav.fresh && speed >= 1.5f && dt < 0.5f) {
@@ -1315,8 +1606,9 @@ static void ui_task(void *arg)
             update_pose(&nav, speed);
             float ts = target_scale(&nav, speed);
             disp_scale += (ts - disp_scale) * 0.2f;
-            render_map_page(&hf, pal, labels, &nlabels);
-            draw_hud(&nav, &hf, pal, nav.map_rx_pct);
+            hf.game = have_geom && ease(chase_lin) > 0.5f;
+            render_map_page(&nav, &hf, pal, labels, &nlabels);
+            draw_hud(&nav, &hf, pal, nav.map_rx_pct, nav.fresh ? speed : 0.0f);
         }
 
         if (settings_take_changed()) {
@@ -1354,6 +1646,9 @@ static void ui_task(void *arg)
             show(lbl_toast, toast_on);
     lvgl_port_unlock();
 }
+        /* 地名标签引用着地图里的文字，标签更新完才能放手 */
+        geom = NULL;
+        nav_geom_release();
 
         int64_t spent = esp_timer_get_time() - now;
         int wait_ms = 66 - (int)(spent / 1000);
@@ -1363,7 +1658,6 @@ static void ui_task(void *arg)
 
 static void alloc_fb(void)
 {
-    geom = (vec_geom_t *)heap_caps_calloc(1, sizeof(vec_geom_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     for (int i = 0; i < 2; i++) {
         fbs[i] = (uint16_t *)heap_caps_malloc(VIEW_W * VIEW_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (fbs[i] == NULL) {

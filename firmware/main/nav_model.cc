@@ -50,6 +50,8 @@ static struct {
     int64_t clock_us;
     uint8_t next_maneuver;
     uint8_t dl_pct;
+    uint8_t wx[20];
+    int64_t wx_us;
 
     /* 正在接收的压缩帧 */
     bool have_meta;
@@ -83,6 +85,8 @@ static struct {
 
 static vec_geom_t *scratch;
 static SemaphoreHandle_t job_sem;
+/* 主循环绘制时借用 s.live，解析线程换代前要等它画完；这样只需两份地图而不是三份 */
+static SemaphoreHandle_t draw_mu;
 
 static void *big_alloc(size_t n)
 {
@@ -298,17 +302,20 @@ static void map_worker(void *arg)
         int roads = 0;
         int pois = 0;
         if (status == FRAME_OK) {
+            xSemaphoreTake(draw_mu, portMAX_DELAY);
             xSemaphoreTake(s.mu, portMAX_DELAY);
             vec_geom_t *tmp = s.live;
             s.live = scratch;
             scratch = tmp;
             s.version++;
+            s.live->seq = s.version;
             s.frames++;
             s.last_bytes = s.job_z;
             s.last_ms = (uint32_t)((esp_timer_get_time() - s.job_us) / 1000);
             roads = s.live->nroad;
             pois = s.live->npoi;
             xSemaphoreGive(s.mu);
+            xSemaphoreGive(draw_mu);
             ESP_LOGI(TAG, "map #%u %lu->%lu bytes roads %d pts %d pois %d labels %d, rx %lums parse %lldms",
                      s.job_id, (unsigned long)s.job_z, (unsigned long)s.job_raw, roads, s.live->npt, pois,
                      s.live->nlabel, (unsigned long)s.last_ms, (esp_timer_get_time() - t0) / 1000);
@@ -322,6 +329,7 @@ void nav_model_init(void)
 {
     memset(&s, 0, sizeof(s));
     s.mu = xSemaphoreCreateMutex();
+    draw_mu = xSemaphoreCreateMutex();
     job_sem = xSemaphoreCreateBinary();
     s.zbuf = (uint8_t *)big_alloc(VEC_MAX_Z);
     s.raw = (uint8_t *)big_alloc(VEC_MAX_RAW);
@@ -502,6 +510,12 @@ void nav_on_packet(const uint8_t *data, uint16_t len)
     case 0x06:
         on_commit(data, len);
         break;
+    case 0x09:
+        if (len >= 20) {
+            memcpy(s.wx, data, 20);
+            s.wx_us = esp_timer_get_time();
+        }
+        break;
     default:
         break;
     }
@@ -579,20 +593,33 @@ void nav_copy_view(nav_view_t *out)
     out->map_frames = s.frames;
     out->map_bytes = s.last_bytes;
     out->map_ms = s.last_ms;
+    out->wx_ok = s.wx_us != 0 && now - s.wx_us < 3LL * 3600 * 1000000;
+    if (out->wx_ok) {
+        out->wx_temp = (int8_t)s.wx[1];
+        out->wx_kind = s.wx[2];
+        out->wx_rain_in = s.wx[3];
+        out->wx_pop = s.wx[4];
+        out->wx_tmin = (int8_t)s.wx[5];
+        out->wx_tmax = (int8_t)s.wx[6];
+        out->wx_wind = s.wx[7];
+        memcpy(out->wx_hours, s.wx + 8, 12);
+    }
     xSemaphoreGive(s.mu);
 }
 
-bool nav_copy_geom(vec_geom_t *out, uint32_t *version)
+const vec_geom_t *nav_geom_acquire(uint32_t *version)
 {
-    bool copied = false;
-    xSemaphoreTake(s.mu, portMAX_DELAY);
-    if (out != NULL && s.live != NULL && s.live->ok && (version == NULL || *version != s.version)) {
-        memcpy(out, s.live, sizeof(*out));
-        if (version != NULL) {
-            *version = s.version;
-        }
-        copied = true;
+    xSemaphoreTake(draw_mu, portMAX_DELAY);
+    if (s.live == NULL || !s.live->ok) {
+        return NULL;
     }
-    xSemaphoreGive(s.mu);
-    return copied;
+    if (version != NULL) {
+        *version = s.version;
+    }
+    return s.live;
+}
+
+void nav_geom_release(void)
+{
+    xSemaphoreGive(draw_mu);
 }

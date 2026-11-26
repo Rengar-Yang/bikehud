@@ -25,8 +25,8 @@
 #define FW_VER_MINOR 0
 
 /* 一帧地图：道路、街区、水系、建筑、地名和兴趣点。都在 PSRAM 里。 */
-#define VEC_MAX_PTS 16000
-#define VEC_MAX_ROADS 3000
+#define VEC_MAX_PTS 20000
+#define VEC_MAX_ROADS 3800
 #define VEC_MAX_LABELS 48
 #define VEC_MAX_POIS 240
 #define VEC_LABEL_CHARS 25
@@ -47,6 +47,8 @@
 #define CLS_WATER 12
 #define CLS_BLOCK 13
 #define CLS_STREAM 15
+#define CLS_WOOD 16  /* 树林：成片种树 */
+#define CLS_GRASS 17 /* 草地、球场：不种树 */
 #define CLS_LABEL 20
 #define CLS_POI 21
 /* 带高度的建筑：cls, 高度(米), n, 点... ；解析后按 CLS_BUILDING 存 */

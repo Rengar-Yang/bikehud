@@ -148,4 +148,29 @@ object Proto {
     }
 
     fun askSettings(): ByteArray = byteArrayOf(0x08)
+
+    /** 天气：当前气温、天气、几小时后下雨（0 正在下，0xFE 今天有雨但不知几点，0xFF 不下）、之后 6 小时。 */
+    fun weather(f: Forecast): ByteArray {
+        val out = ByteArray(20)
+        out[0] = 0x09
+        out[1] = f.temp.coerceIn(-60, 60).toByte()
+        out[2] = f.kind.toByte()
+        val r = f.rainIn()
+        out[3] = when {
+            r >= 0 -> r.coerceAtMost(12)
+            f.rainToday() -> 0xFE
+            else -> 0xFF
+        }.toByte()
+        out[4] = f.pop3().coerceIn(0, 100).toByte()
+        val (lo, hi) = f.range12()
+        out[5] = lo.coerceIn(-60, 60).toByte()
+        out[6] = hi.coerceIn(-60, 60).toByte()
+        out[7] = f.windLevel.coerceIn(0, 12).toByte()
+        for (i in 0 until 6) {
+            val h = f.hours.getOrNull(i) ?: break
+            out[8 + i * 2] = h.kind.toByte()
+            out[9 + i * 2] = (h.temp.coerceIn(-60, 60) + 128).toByte()
+        }
+        return out
+    }
 }

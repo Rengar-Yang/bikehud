@@ -27,8 +27,8 @@ object MapVec {
         val tilesTotal: Int
     )
 
-    private const val MAX_PTS = 15800
-    private const val MAX_SHAPES = 2900
+    private const val MAX_PTS = 19800
+    private const val MAX_SHAPES = 3700
     private const val ROUTE_PTS = 2400
     private const val MAX_POIS = 230
     private const val MAX_LABELS = 46
@@ -359,7 +359,7 @@ object MapVec {
     }
 
     private fun isArea(cls: Int) = cls == OsmStore.CLS_BUILDING || cls == OsmStore.CLS_PARK ||
-        cls == OsmStore.CLS_WATER || cls == OsmStore.CLS_BLOCK
+        cls == OsmStore.CLS_WATER || cls == OsmStore.CLS_BLOCK || cls == OsmStore.CLS_WOOD || cls == OsmStore.CLS_GRASS
 
     private fun epsOf(cls: Int) = when (cls) {
         OsmStore.CLS_HIGHWAY, OsmStore.CLS_MAJOR -> 2.5
@@ -378,8 +378,9 @@ object MapVec {
         OsmStore.CLS_STREET -> 0.75
         OsmStore.CLS_WATER -> 0.8
         OsmStore.CLS_CYCLE -> 0.9
-        OsmStore.CLS_PARK -> 1.0
+        OsmStore.CLS_PARK, OsmStore.CLS_WOOD -> 1.0
         OsmStore.CLS_STREAM -> 1.1
+        OsmStore.CLS_GRASS -> 1.4
         OsmStore.CLS_MINOR -> 1.25
         OsmStore.CLS_RAIL -> 1.3
         OsmStore.CLS_PATH -> 1.5

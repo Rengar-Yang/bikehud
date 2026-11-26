@@ -1,5 +1,6 @@
 package com.bikehud.nav
 
+import android.os.SystemClock
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -199,6 +200,46 @@ object Amap {
         return root.optJSONObject("regeocode")?.optString("formatted_address").orEmpty().ifBlank { "地图选点" }
     }
 
+    /** 高德天气：实况加 4 天逐日预报，没有逐小时数据。 */
+    fun weather(key: String, lng: Double, lat: Double): Forecast {
+        val regeo = JSONObject(getText("https://restapi.amap.com/v3/geocode/regeo?location=$lng,$lat&key=${enc(key)}&extensions=base"))
+        if (regeo.optString("status") != "1") throw IllegalStateException(explain(regeo.toString()))
+        val adcode = regeo.optJSONObject("regeocode")?.optJSONObject("addressComponent")?.optString("adcode").orEmpty()
+        if (adcode.isBlank()) throw IllegalStateException("这里查不到行政区，无法获取天气")
+        val base = "https://restapi.amap.com/v3/weather/weatherInfo?city=$adcode&key=${enc(key)}"
+        val live = JSONObject(getText("$base&extensions=base"))
+        if (live.optString("status") != "1") throw IllegalStateException(explain(live.toString()))
+        val now = live.getJSONArray("lives").getJSONObject(0)
+        val all = JSONObject(getText("$base&extensions=all"))
+        val casts = all.optJSONArray("forecasts")?.optJSONObject(0)?.optJSONArray("casts")
+        val days = ArrayList<WxDay>()
+        if (casts != null) {
+            for (i in 0 until casts.length()) {
+                val c = casts.getJSONObject(i)
+                val day = Weather.fromText(c.optString("dayweather"))
+                val night = Weather.fromText(c.optString("nightweather"))
+                days.add(
+                    WxDay(
+                        Weather.dayLabel(i, c.optString("date")),
+                        maxOf(day, night).takeIf { Weather.wet(it) } ?: day,
+                        c.optString("nighttemp").toIntOrNull() ?: 0,
+                        c.optString("daytemp").toIntOrNull() ?: 0,
+                        0
+                    )
+                )
+            }
+        }
+        val wind = now.optString("windpower").filter { it.isDigit() }.takeLast(2).toIntOrNull() ?: 0
+        return Forecast(
+            now.optString("temperature").toIntOrNull() ?: 0,
+            Weather.fromText(now.optString("weather")),
+            wind.coerceIn(0, 12),
+            emptyList(),
+            days,
+            "高德"
+        )
+    }
+
     fun bicycle(key: String, origin: LatLng, dest: LatLng): RideRoute {
         val url = "https://restapi.amap.com/v4/direction/bicycling?origin=${origin.lng},${origin.lat}" +
             "&destination=${dest.lng},${dest.lat}&key=${enc(key)}"
@@ -370,6 +411,8 @@ object Amap {
             "INVALID_USER_KEY" -> "Key 无效，请检查是否完整粘贴。"
             "INVALID_USER_SCODE" -> "Key 的安全校验拦住了请求。Web服务 Key 不要限制成仅 SDK。"
             "DAILY_QUERY_OVER_LIMIT", "USER_DAILY_QUERY_OVER_LIMIT" -> "今天的高德调用次数已经用完。"
+            "CUQPS_HAS_EXCEEDED_THE_LIMIT", "CKQPS_HAS_EXCEEDED_THE_LIMIT", "CQPS_HAS_EXCEEDED_THE_LIMIT",
+            "ACCESS_TOO_FREQUENT" -> "高德请求太频繁，稍后自动重试"
             "SERVICE_NOT_AVAILABLE" -> "这个 Key 没有开通对应服务。需要地理编码、骑行路径规划和输入提示。"
             "result are empty", "ENGINE_RESPONSE_DATA_ERROR" -> "没有找到骑行路线。请把目的地点在道路附近，并确认定位在国内。"
             else -> if (info.isNotBlank()) "高德返回：$info" else "高德请求失败"
@@ -378,7 +421,41 @@ object Amap {
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
 
-    private fun getText(url: String) = getBytes(url).toString(Charsets.UTF_8)
+    /** 当天配额用完，重试也没用。 */
+    class QuotaError(message: String) : IllegalStateException(message)
+
+    /** 个人 Key 每秒只允许几次请求；所有接口共用这个间隔。 */
+    private const val GAP_MS = 380L
+    private val gate = Object()
+    private var nextAt = 0L
+
+    private fun pace(extra: Long = 0L) {
+        val wait: Long
+        synchronized(gate) {
+            val now = SystemClock.elapsedRealtime()
+            val at = maxOf(now, nextAt) + extra
+            nextAt = at + GAP_MS
+            wait = at - now
+        }
+        if (wait > 0) Thread.sleep(wait)
+    }
+
+    private fun overQps(body: String) =
+        body.contains("QPS_HAS_EXCEEDED_THE_LIMIT") || body.contains("ACCESS_TOO_FREQUENT")
+
+    private fun overDaily(body: String) =
+        body.contains("DAILY_QUERY_OVER_LIMIT") || body.contains("USER_DAILY_QUERY_OVER_LIMIT")
+
+    private fun getText(url: String): String {
+        var body = ""
+        for (attempt in 0 until 4) {
+            pace(if (attempt == 0) 0L else 900L * attempt)
+            body = getBytes(url).toString(Charsets.UTF_8)
+            if (overDaily(body)) throw QuotaError(explain(body))
+            if (!overQps(body)) return body
+        }
+        return body
+    }
 
     private fun getBytes(url: String): ByteArray {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {

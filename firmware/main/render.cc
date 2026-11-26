@@ -567,9 +567,15 @@ static int zoom_w(float z, float base, int min)
  * 俯视时屏幕坐标就是 (cx+fx, cy-fy)；倾斜时绕水平轴转 pitch，再做透视。
  * tilt=0 时公式退化成俯视，所以 tilt 连续变化就是过渡动画。 */
 
-#define CAM_D 300.0f          /* 相机到观察点的距离，平面像素 */
+#define CAM_D 300.0f          /* 相机到观察点的距离，平面像素；同时是焦距 */
 #define CAM_PITCH_MAX 63.0f   /* 完全倾斜时的俯仰角；地平线会进入画面 */
-#define CAM_NEAR 0.3f         /* 深度小于 CAM_D*CAM_NEAR 的点算在相机后面 */
+#define CAM_NEAR 0.3f         /* 深度小于 d*CAM_NEAR 的点算在相机后面 */
+/* 第三人称：焦距短一些（视野约 62°），相机离地 CHASE_EYE_M 米跟在车后 */
+#define CHASE_D 200.0f
+/* 镜头太低时脚下几米的路面会占满半个屏幕，抬到 4.5 米、略微放平，近处路面约占三分之一屏宽 */
+#define CHASE_PITCH 70.0f
+#define CHASE_EYE_M 4.5f
+#define CHASE_FAR_M 650.0f    /* 更远的路埋在雾里，不画 */
 
 static struct {
     float rc, rs, inv; /* 地图旋转和缩放 */
@@ -577,14 +583,22 @@ static struct {
     float cx, cy;
     float ps, pc;      /* pitch 的 sin/cos */
     float tilt;
+    float chase;       /* 0 普通 2.5D，1 第三人称 */
+    float d;
     float near_fy;     /* 平面 fy 小于它就在近裁剪面后面 */
+    float far_fy;
     float hy;          /* 地平线的屏幕 y */
     bool tilted;
 } cam;
 
-static int16_t *fl_x;
-static int16_t *fl_y;
+static float *fl_x;
+static float *fl_y;
 static uint8_t *pt_ok;
+
+float rd_chase_mpp(void)
+{
+    return CHASE_EYE_M / (CHASE_D * cosf(CHASE_PITCH * (float)M_PI / 180.0f));
+}
 
 static void cam_setup(const map_view_t *v)
 {
@@ -597,12 +611,19 @@ static void cam_setup(const map_view_t *v)
     cam.cx = (float)v->cx;
     cam.cy = (float)v->cy;
     cam.tilt = v->tilt < 0.0f ? 0.0f : (v->tilt > 1.0f ? 1.0f : v->tilt);
-    float th = cam.tilt * CAM_PITCH_MAX * (float)M_PI / 180.0f;
+    cam.chase = v->chase < 0.0f ? 0.0f : (v->chase > 1.0f ? 1.0f : v->chase);
+    if (cam.tilt < 0.999f) {
+        cam.chase = 0.0f;
+    }
+    cam.d = CAM_D + (CHASE_D - CAM_D) * cam.chase;
+    float pitch = CAM_PITCH_MAX + (CHASE_PITCH - CAM_PITCH_MAX) * cam.chase;
+    float th = cam.tilt * pitch * (float)M_PI / 180.0f;
     cam.ps = sinf(th);
     cam.pc = cosf(th);
     cam.tilted = cam.tilt > 0.002f;
-    cam.near_fy = cam.tilted ? -(1.0f - CAM_NEAR) * CAM_D / cam.ps : -1e9f;
-    cam.hy = cam.tilted ? cam.cy - CAM_D * cam.pc / cam.ps : -1e9f;
+    cam.near_fy = cam.tilted ? -(1.0f - CAM_NEAR) * cam.d / cam.ps : -1e9f;
+    cam.far_fy = cam.chase > 0.3f ? CHASE_FAR_M * cam.inv : 1e12f;
+    cam.hy = cam.tilted ? cam.cy - cam.d * cam.pc / cam.ps : -1e9f;
 }
 
 static uint16_t sky_at(int y)
@@ -634,10 +655,11 @@ static void draw_haze(void)
     if (!cam.tilted || cam.hy < -30.0f) {
         return;
     }
-    const int below = 46;
-    const int above = 30;
+    /* 第三人称时楼和树就在地平线附近，雾太浓会把它们洗成半透明，只留窄窄一条 */
+    const int below = cam.chase > 0.5f ? 14 : 46;
+    const int above = cam.chase > 0.5f ? 16 : 30;
     int hy = (int)cam.hy;
-    int strength = (int)(cam.tilt * cam.tilt * 255.0f);
+    int strength = (int)(cam.tilt * cam.tilt * (cam.chase > 0.5f ? 150.0f : 255.0f));
     for (int y = hy - above; y <= hy + below; y++) {
         if ((unsigned)y >= VIEW_H) {
             continue;
@@ -679,11 +701,11 @@ static inline float cam_proj(float fx, float fy, float z, float *sx, float *sy)
         *sy = cam.cy - fy - z;
         return 1.0f;
     }
-    float depth = CAM_D + fy * cam.ps - z * cam.pc;
-    if (depth < CAM_D * CAM_NEAR) {
+    float depth = cam.d + fy * cam.ps - z * cam.pc;
+    if (depth < cam.d * CAM_NEAR) {
         return 0.0f;
     }
-    float k = CAM_D / depth;
+    float k = cam.d / depth;
     *sx = cam.cx + fx * k;
     *sy = cam.cy - (fy * cam.pc + z * cam.ps) * k;
     return k;
@@ -700,26 +722,15 @@ static inline int16_t clamp_px(float v)
     return (int16_t)lroundf(v);
 }
 
-static inline int16_t clamp_fl(float v)
-{
-    if (v > 30000.0f) {
-        return 30000;
-    }
-    if (v < -30000.0f) {
-        return -30000;
-    }
-    return (int16_t)lroundf(v);
-}
-
-/* 地图坐标到屏幕；在相机后面返回 0，否则返回缩放倍数 */
-static float world_to_screen(float e, float n, int *x, int *y)
+/* 地图坐标（离地 z 米）到屏幕；在相机后面返回 0，否则返回缩放倍数 */
+static float world_to_screen_z(float e, float n, float z_m, int *x, int *y)
 {
     float fx;
     float fy;
     to_flat(e, n, &fx, &fy);
     float sx;
     float sy;
-    float k = cam_proj(fx, fy, 0.0f, &sx, &sy);
+    float k = cam_proj(fx, fy, z_m * cam.inv, &sx, &sy);
     if (k <= 0.0f) {
         return 0.0f;
     }
@@ -728,15 +739,90 @@ static float world_to_screen(float e, float n, int *x, int *y)
     return k;
 }
 
+static float world_to_screen(float e, float n, int *x, int *y)
+{
+    return world_to_screen_z(e, n, 0.0f, x, y);
+}
+
+/* 平面 fy 处的透视缩放 */
+static inline float depth_k(float fy)
+{
+    if (!cam.tilted) {
+        return 1.0f;
+    }
+    float depth = cam.d + fy * cam.ps;
+    if (depth < cam.d * CAM_NEAR) {
+        depth = cam.d * CAM_NEAR;
+    }
+    return cam.d / depth;
+}
+
 /* 线宽随远近变化，俯视时不变 */
 static inline int depth_w(int w, float fy)
 {
     if (!cam.tilted) {
         return w;
     }
-    float k = CAM_D / (CAM_D + fy * cam.ps);
-    int out = (int)((float)w * k + 0.5f);
+    int out = (int)((float)w * depth_k(fy) + 0.5f);
     return out < 1 ? 1 : (out > w * 2 ? w * 2 : out);
+}
+
+/* 地面上的多边形（平面坐标），先按近裁剪面截掉相机后面的部分再投影填充。n 不超过 16。 */
+static void poly_flat(const float *px, const float *py, int n, uint16_t c)
+{
+    int xs[34];
+    int ys[34];
+    float lim = cam.near_fy * 0.97f;
+    int m = 0;
+    for (int k = 0; k < n; k++) {
+        int j = (k + 1) % n;
+        bool ain = !cam.tilted || py[k] >= lim;
+        bool bin = !cam.tilted || py[j] >= lim;
+        float sx, sy;
+        if (ain) {
+            cam_proj(px[k], py[k], 0.0f, &sx, &sy);
+            xs[m] = clamp_px(sx);
+            ys[m] = clamp_px(sy);
+            m++;
+        }
+        if (ain != bin) {
+            float t = (lim - py[k]) / (py[j] - py[k]);
+            cam_proj(px[k] + (px[j] - px[k]) * t, lim, 0.0f, &sx, &sy);
+            xs[m] = clamp_px(sx);
+            ys[m] = clamp_px(sy);
+            m++;
+        }
+    }
+    fill_poly(xs, ys, m, c);
+}
+
+/* 地面上的一段带宽度的路（平面坐标，hw 是半宽） */
+static void quad_flat(float ax, float ay, float bx, float by, float hw, uint16_t c)
+{
+    float dx = bx - ax;
+    float dy = by - ay;
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 0.01f) {
+        return;
+    }
+    float nx = -dy / len * hw;
+    float ny = dx / len * hw;
+    float px[4] = {ax + nx, bx + nx, bx - nx, ax - nx};
+    float py[4] = {ay + ny, by + ny, by - ny, ay - ny};
+    poly_flat(px, py, 4, c);
+}
+
+/* 地面上的圆（八边形），用来补路段之间的接缝 */
+static void disk_flat(float x, float y, float r, uint16_t c)
+{
+    static const float kc[8] = {1.0f, 0.7071f, 0.0f, -0.7071f, -1.0f, -0.7071f, 0.0f, 0.7071f};
+    float px[8];
+    float py[8];
+    for (int i = 0; i < 8; i++) {
+        px[i] = x + kc[i] * r;
+        py[i] = y + kc[(i + 2) & 7] * r;
+    }
+    poly_flat(px, py, 8, c);
 }
 
 /* 平面坐标的线段：先在近裁剪面截断再投影 */
@@ -769,7 +855,7 @@ static void seg_flat(float ax, float ay, float bx, float by, int w, uint16_t c)
 static void seg(int i, int j, int w, uint16_t c)
 {
     if (pt_ok[i] && pt_ok[j]) {
-        rd_line(px_x[i], px_y[i], px_x[j], px_y[j], depth_w(w, (float)(fl_y[i] + fl_y[j]) * 0.5f), c);
+        rd_line(px_x[i], px_y[i], px_x[j], px_y[j], depth_w(w, (fl_y[i] + fl_y[j]) * 0.5f), c);
         return;
     }
     if (!pt_ok[i] && !pt_ok[j]) {
@@ -781,17 +867,13 @@ static void seg(int i, int j, int w, uint16_t c)
 static void project_all(const vec_geom_t *g, const map_view_t *v)
 {
     if (fl_x == NULL) {
-        fl_x = (int16_t *)heap_caps_malloc(VEC_MAX_PTS * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        fl_y = (int16_t *)heap_caps_malloc(VEC_MAX_PTS * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        fl_x = (float *)heap_caps_malloc(VEC_MAX_PTS * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        fl_y = (float *)heap_caps_malloc(VEC_MAX_PTS * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         pt_ok = (uint8_t *)heap_caps_malloc(VEC_MAX_PTS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     cam_setup(v);
     for (int i = 0; i < g->npt; i++) {
-        float fx;
-        float fy;
-        to_flat((float)g->pts[i].e, (float)g->pts[i].n, &fx, &fy);
-        fl_x[i] = clamp_fl(fx);
-        fl_y[i] = clamp_fl(fy);
+        to_flat((float)g->pts[i].e, (float)g->pts[i].n, &fl_x[i], &fl_y[i]);
         float sx;
         float sy;
         if (cam_proj(fl_x[i], fl_y[i], 0.0f, &sx, &sy) > 0.0f) {
@@ -824,6 +906,14 @@ static void project_all(const vec_geom_t *g, const map_view_t *v)
                 if (px_y[i] > maxy) maxy = px_y[i];
             }
             vis[r] = (maxx >= -12 && minx < VIEW_W + 12 && maxy >= -12 && miny < VIEW_H + 12) ? 1 : 0;
+        }
+        if (vis[r] && cam.far_fy < 1e11f) {
+            float near = 1e12f;
+            for (int k = 0; k < road->n; k++) {
+                float fy = fl_y[road->begin + k];
+                near = fy < near ? fy : near;
+            }
+            vis[r] = near < cam.far_fy ? 1 : 0;
         }
     }
 }
@@ -910,13 +1000,13 @@ static void draw_areas(const vec_geom_t *g, int cls, uint16_t c, uint16_t edge, 
 /* ---------- 2.5D 建筑 ---------- */
 
 static uint16_t *bld_idx;
-static int16_t *bld_key;
+static float *bld_key;
 
 static int bld_cmp(const void *a, const void *b)
 {
-    int ka = bld_key[*(const uint16_t *)a];
-    int kb = bld_key[*(const uint16_t *)b];
-    return kb - ka; /* 远的先画 */
+    float ka = bld_key[*(const uint16_t *)a];
+    float kb = bld_key[*(const uint16_t *)b];
+    return ka < kb ? 1 : (ka > kb ? -1 : 0); /* 远的先画 */
 }
 
 static uint16_t shade(uint16_t c, int a)
@@ -924,12 +1014,327 @@ static uint16_t shade(uint16_t c, int a)
     return blend(c, 0, (uint8_t)a);
 }
 
+/* ---------- 第三人称的树 ----------
+ * 只在地图标成树林（密）和公园（稀）的地块里种，草地、球场不种。
+ * 树不占地图数据也不占传输：按世界坐标的固定网格现算，用坐标哈希决定有没有树、多高，车动时树不会跳。
+ * 先把附近的路、河、楼画进一张 2 米格子的占用图，压在上面的树去掉，免得树长在路上。
+ * 这一步只在换地图或走出 80 米后重做一次，每帧只做投影和取最近的一批。 */
+
+#define TREE_MAX 160
+#define TREE_RANGE_M 220.0f
+#define WTREE_MAX 1600
+#define WTREE_R_M 260.0f
+#define OCC_CELL_M 2.0f
+#define OCC_N 264 /* 覆盖 528 米见方 */
+
+typedef struct {
+    float fx, fy;
+    float h, r;
+} tree_t;
+
+typedef struct {
+    int16_t e, n;
+    uint8_t h_dm, r_dm;
+} wtree_t;
+
+static tree_t *trees;
+static int ntree;
+static wtree_t *wtrees;
+static int nwtree;
+static uint8_t *occ;
+static uint32_t wtree_seq = 0xFFFFFFFFu;
+static float wtree_e, wtree_n;
+
+static inline uint32_t hash2(int a, int b)
+{
+    uint32_t h = (uint32_t)a * 73856093u ^ (uint32_t)b * 19349663u;
+    h ^= h >> 13;
+    h *= 0x5bd1e995u;
+    h ^= h >> 15;
+    return h;
+}
+
+static void tree_add(const wtree_t *w)
+{
+    float fx;
+    float fy;
+    to_flat((float)w->e, (float)w->n, &fx, &fy);
+    if (fy > TREE_RANGE_M * cam.inv) {
+        return;
+    }
+    float depth = cam.d + fy * cam.ps;
+    if (depth < cam.d * CAM_NEAR * 1.6f || fabsf(fx) * cam.d > 150.0f * depth) {
+        return;
+    }
+    tree_t t = {fx, fy, (float)w->h_dm * 0.1f, (float)w->r_dm * 0.1f};
+    if (ntree < TREE_MAX) {
+        trees[ntree++] = t;
+        return;
+    }
+    int far = 0;
+    for (int i = 1; i < ntree; i++) {
+        if (trees[i].fy > trees[far].fy) {
+            far = i;
+        }
+    }
+    if (trees[far].fy > fy) {
+        trees[far] = t;
+    }
+}
+
+static bool inside(const vec_geom_t *g, const vec_road_t *road, float e, float n)
+{
+    bool in = false;
+    for (int k = 0, j = road->n - 1; k < road->n; j = k++) {
+        const vec_pt_t *a = &g->pts[road->begin + k];
+        const vec_pt_t *b = &g->pts[road->begin + j];
+        if ((a->n > n) != (b->n > n) && e < (float)(b->e - a->e) * (n - a->n) / (float)(b->n - a->n) + a->e) {
+            in = !in;
+        }
+    }
+    return in;
+}
+
+static int tree_cmp(const void *a, const void *b)
+{
+    float ka = ((const tree_t *)a)->fy;
+    float kb = ((const tree_t *)b)->fy;
+    return ka < kb ? 1 : (ka > kb ? -1 : 0);
+}
+
+static void build_world_trees(const vec_geom_t *g);
+
+static void collect_trees(const vec_geom_t *g)
+{
+    ntree = 0;
+    if (cam.chase < 0.5f) {
+        return;
+    }
+    if (trees == NULL) {
+        trees = (tree_t *)heap_caps_malloc(TREE_MAX * sizeof(tree_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (trees == NULL) {
+            return;
+        }
+    }
+    if (wtrees == NULL) {
+        wtrees = (wtree_t *)heap_caps_malloc(WTREE_MAX * sizeof(wtree_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        occ = (uint8_t *)heap_caps_malloc(OCC_N * OCC_N / 8, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (wtrees == NULL || occ == NULL) {
+            return;
+        }
+    }
+    float de = cam.east - wtree_e;
+    float dn = cam.north - wtree_n;
+    if (g->seq != wtree_seq || de * de + dn * dn > 80.0f * 80.0f) {
+        build_world_trees(g);
+    }
+    for (int i = 0; i < nwtree; i++) {
+        tree_add(&wtrees[i]);
+    }
+    qsort(trees, ntree, sizeof(tree_t), tree_cmp);
+}
+
+/* 占用图：以 (wtree_e, wtree_n) 为中心、2 米一格 */
+static inline bool occ_cell(float e, float n, int *x, int *y)
+{
+    *x = (int)floorf((e - wtree_e) / OCC_CELL_M) + OCC_N / 2;
+    *y = (int)floorf((n - wtree_n) / OCC_CELL_M) + OCC_N / 2;
+    return (unsigned)*x < OCC_N && (unsigned)*y < OCC_N;
+}
+
+static void occ_box(int x0, int y0, int x1, int y1)
+{
+    x0 = x0 < 0 ? 0 : x0;
+    y0 = y0 < 0 ? 0 : y0;
+    x1 = x1 >= OCC_N ? OCC_N - 1 : x1;
+    y1 = y1 >= OCC_N ? OCC_N - 1 : y1;
+    for (int y = y0; y <= y1; y++) {
+        for (int x = x0; x <= x1; x++) {
+            occ[(y * OCC_N + x) >> 3] |= (uint8_t)(1 << (x & 7));
+        }
+    }
+}
+
+static bool occ_hit(float e, float n)
+{
+    int x;
+    int y;
+    if (!occ_cell(e, n, &x, &y)) {
+        return true;
+    }
+    return (occ[(y * OCC_N + x) >> 3] >> (x & 7)) & 1;
+}
+
+/* 路、铁路、河的半宽（米），已经加上树冠要让出的距离；不是线的返回负数 */
+static float line_clear_m(int cls)
+{
+    switch (cls) {
+    case CLS_HIGHWAY:
+        return 9.0f;
+    case CLS_MAJOR:
+        return 7.0f;
+    case CLS_STREET:
+        return 5.0f;
+    case CLS_MINOR:
+    case CLS_RAIL:
+        return 4.0f;
+    case CLS_PATH:
+    case CLS_CYCLE:
+        return 2.5f;
+    case CLS_STREAM:
+        return 6.0f;
+    default:
+        return -1.0f;
+    }
+}
+
+static void build_world_trees(const vec_geom_t *g)
+{
+    nwtree = 0;
+    wtree_seq = g->seq;
+    wtree_e = cam.east;
+    wtree_n = cam.north;
+    memset(occ, 0, OCC_N * OCC_N / 8);
+    const float half = OCC_N * OCC_CELL_M * 0.5f;
+    for (int r = 0; r < g->nroad; r++) {
+        const vec_road_t *road = &g->roads[r];
+        if (road->cls == CLS_BUILDING || road->cls == CLS_WATER) {
+            /* 楼和水面按外包框占格，粗一点无所谓 */
+            float e0 = 1e9f, e1 = -1e9f, n0 = 1e9f, n1 = -1e9f;
+            for (int k = 0; k < road->n; k++) {
+                const vec_pt_t *p = &g->pts[road->begin + k];
+                e0 = p->e < e0 ? p->e : e0;
+                e1 = p->e > e1 ? p->e : e1;
+                n0 = p->n < n0 ? p->n : n0;
+                n1 = p->n > n1 ? p->n : n1;
+            }
+            if (e1 < wtree_e - half || e0 > wtree_e + half || n1 < wtree_n - half || n0 > wtree_n + half) {
+                continue;
+            }
+            if (road->cls == CLS_WATER && (e1 - e0) * (n1 - n0) > 4000.0f) {
+                continue; /* 大片水面外包框会盖住岸边的林子，交给下面逐点判断 */
+            }
+            int x0, y0, x1, y1;
+            occ_cell(e0 - 1.5f, n0 - 1.5f, &x0, &y0);
+            occ_cell(e1 + 1.5f, n1 + 1.5f, &x1, &y1);
+            occ_box(x0, y0, x1, y1);
+            continue;
+        }
+        float hw = line_clear_m(road->cls);
+        if (hw < 0.0f) {
+            continue;
+        }
+        int rad = (int)(hw / OCC_CELL_M + 0.5f);
+        for (int k = 1; k < road->n; k++) {
+            const vec_pt_t *a = &g->pts[road->begin + k - 1];
+            const vec_pt_t *b = &g->pts[road->begin + k];
+            float se = (float)(b->e - a->e);
+            float sn = (float)(b->n - a->n);
+            float len = sqrtf(se * se + sn * sn);
+            float me = (a->e + b->e) * 0.5f - wtree_e;
+            float mn = (a->n + b->n) * 0.5f - wtree_n;
+            float reach = half * 1.42f + len * 0.5f;
+            if (me * me + mn * mn > reach * reach) {
+                continue;
+            }
+            int steps = (int)(len / OCC_CELL_M) + 1;
+            for (int s = 0; s <= steps; s++) {
+                float t = (float)s / (float)steps;
+                int x;
+                int y;
+                occ_cell(a->e + se * t, a->n + sn * t, &x, &y);
+                if (x < -rad || y < -rad || x >= OCC_N + rad || y >= OCC_N + rad) {
+                    continue;
+                }
+                occ_box(x - rad, y - rad, x + rad, y + rad);
+            }
+        }
+    }
+
+    int budget = 9000;
+    for (int r = 0; r < g->nroad && budget > 0; r++) {
+        const vec_road_t *road = &g->roads[r];
+        bool wood = road->cls == CLS_WOOD;
+        if ((!wood && road->cls != CLS_PARK) || road->n < 3) {
+            continue;
+        }
+        const float step = wood ? 8.0f : 13.0f;
+        float e0 = 1e9f, e1 = -1e9f, n0 = 1e9f, n1 = -1e9f;
+        for (int k = 0; k < road->n; k++) {
+            const vec_pt_t *p = &g->pts[road->begin + k];
+            e0 = p->e < e0 ? p->e : e0;
+            e1 = p->e > e1 ? p->e : e1;
+            n0 = p->n < n0 ? p->n : n0;
+            n1 = p->n > n1 ? p->n : n1;
+        }
+        /* 树林很密，只种近处；远处的林子靠绿色地块和雾带过 */
+        float reach = wood ? 150.0f : WTREE_R_M;
+        e0 = fmaxf(e0, wtree_e - reach);
+        e1 = fminf(e1, wtree_e + reach);
+        n0 = fmaxf(n0, wtree_n - reach);
+        n1 = fminf(n1, wtree_n + reach);
+        float jit = step * 0.4f;
+        for (float gn = floorf(n0 / step) * step; gn <= n1 && budget > 0; gn += step) {
+            for (float ge = floorf(e0 / step) * step; ge <= e1 && budget > 0 && nwtree < WTREE_MAX; ge += step) {
+                budget--;
+                uint32_t h = hash2((int)(ge / step) + (wood ? 7919 : 0), (int)(gn / step));
+                if (wood ? (h & 7) == 0 : (h & 1) == 0) {
+                    continue;
+                }
+                float e = ge + ((float)((h >> 4) & 15) / 15.0f - 0.5f) * jit;
+                float n = gn + ((float)((h >> 8) & 15) / 15.0f - 0.5f) * jit;
+                if (occ_hit(e, n) || !inside(g, road, e, n)) {
+                    continue;
+                }
+                wtree_t *w = &wtrees[nwtree++];
+                w->e = (int16_t)lroundf(e);
+                w->n = (int16_t)lroundf(n);
+                if (wood) {
+                    w->h_dm = (uint8_t)(70 + ((h >> 12) & 15) * 3);
+                    w->r_dm = (uint8_t)(20 + ((h >> 16) & 7) * 1.5f);
+                } else {
+                    w->h_dm = (uint8_t)(50 + ((h >> 12) & 15) * 2);
+                    w->r_dm = (uint8_t)(16 + ((h >> 16) & 7) * 1.5f);
+                }
+            }
+        }
+    }
+}
+
+static void draw_tree(const tree_t *t)
+{
+    float gx;
+    float gy;
+    float k = cam_proj(t->fx, t->fy, 0.0f, &gx, &gy);
+    if (k <= 0.0f) {
+        return;
+    }
+    float cx;
+    float cy;
+    if (cam_proj(t->fx, t->fy, t->h * cam.inv, &cx, &cy) <= 0.0f) {
+        return;
+    }
+    int r = (int)(t->r * cam.inv * k + 0.5f);
+    if (r > 70) {
+        return;
+    }
+    uint16_t dark = pal->dark ? pal->tree : rd_rgb(82, 138, 70);
+    uint16_t lite = pal->dark ? blend(pal->tree, rd_rgb(120, 150, 110), 70) : rd_rgb(124, 180, 98);
+    uint16_t trunk = pal->dark ? rd_rgb(50, 40, 32) : rd_rgb(120, 92, 62);
+    int tw = (int)(0.3f * cam.inv * k + 0.5f);
+    rd_line((int)gx, (int)gy, (int)cx, (int)cy, tw < 1 ? 1 : tw, trunk);
+    rd_disk((int)cx, (int)cy, r, dark);
+    if (r >= 3) {
+        rd_disk((int)cx - r / 4, (int)cy - r / 4, r * 2 / 3, lite);
+    }
+}
+
 /* 楼块按远近排序后逐个画：先画朝向相机的墙（按朝向明暗），再盖楼顶 */
 static void draw_buildings_3d(const vec_geom_t *g, const map_view_t *v)
 {
     if (bld_idx == NULL) {
         bld_idx = (uint16_t *)heap_caps_malloc(VEC_MAX_ROADS * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        bld_key = (int16_t *)heap_caps_malloc(VEC_MAX_ROADS * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        bld_key = (float *)heap_caps_malloc(VEC_MAX_ROADS * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (bld_idx == NULL || bld_key == NULL) {
             return;
         }
@@ -940,46 +1345,73 @@ static void draw_buildings_3d(const vec_geom_t *g, const map_view_t *v)
         if (road->cls != CLS_BUILDING || !vis[r] || road->n < 3) {
             continue;
         }
-        bool ok = true;
-        int sum = 0;
-        for (int k = 0; k < road->n && ok; k++) {
-            ok = pt_ok[road->begin + k] != 0;
+        int ok = 0;
+        float sum = 0.0f;
+        for (int k = 0; k < road->n; k++) {
+            ok += pt_ok[road->begin + k];
             sum += fl_y[road->begin + k];
         }
-        if (!ok) {
+        /* 第三人称时路边的楼常有一角在镜头后面，照样画（那几个角贴到近裁剪面上） */
+        if (ok == 0 || (ok < road->n && cam.chase < 0.5f)) {
             continue;
         }
-        bld_key[r] = (int16_t)(sum / road->n);
+        bld_key[r] = sum / (float)road->n;
         bld_idx[nb++] = (uint16_t)r;
     }
     qsort(bld_idx, nb, sizeof(uint16_t), bld_cmp);
+    collect_trees(g);
+    int ti = 0;
+    float lim = cam.near_fy * 0.97f;
 
     static int gx[256], gy[256], rx[256], ry[256];
     uint16_t roof = pal->building;
     uint16_t wall = pal->building;
     uint16_t edge = v->mpp < 1.8f ? pal->building_edge : pal->building;
+    if (cam.chase > 0.5f) {
+        /* 第三人称时楼和地面颜色拉开，墙面更实，不然楼像半透明的 */
+        roof = pal->dark ? rd_rgb(74, 80, 94) : rd_rgb(214, 200, 184);
+        wall = pal->dark ? rd_rgb(92, 98, 114) : rd_rgb(226, 206, 182);
+        edge = pal->dark ? rd_rgb(40, 44, 52) : rd_rgb(150, 132, 114);
+    }
     float lx = -0.7f, ly = 0.7f; /* 屏幕坐标：光从左前方来 */
     for (int b = 0; b < nb; b++) {
+        while (ti < ntree && trees[ti].fy > bld_key[bld_idx[b]]) {
+            draw_tree(&trees[ti++]);
+        }
         const vec_road_t *road = &g->roads[bld_idx[b]];
         int n = road->n;
-        /* 高楼压缩，离观察点近的再压低，免得挡住车标附近 */
-        float hm = road->h ? (float)road->h : 9.0f;
+        /* 高楼压缩，离观察点近的再压低，免得挡住车标附近；第三人称时用真实高度 */
+        float raw = road->h ? (float)road->h : 9.0f;
+        float hm = raw;
         if (hm > 20.0f) {
             hm = 20.0f + (hm - 20.0f) * 0.4f;
         }
         if (hm > 45.0f) {
             hm = 45.0f;
         }
-        float near = ((float)bld_key[bld_idx[b]] + 30.0f) / 150.0f;
+        float near = (bld_key[bld_idx[b]] + 30.0f) / 150.0f;
         near = near < 0.3f ? 0.3f : (near > 1.0f ? 1.0f : near);
-        float z = hm * near * cam.inv * cam.tilt;
+        hm *= near;
+        if (raw > 90.0f) {
+            raw = 90.0f;
+        }
+        hm += (raw - hm) * cam.chase;
+        float z = hm * cam.inv * cam.tilt;
         long area2 = 0;
         for (int k = 0; k < n; k++) {
             int i = road->begin + k;
-            gx[k] = px_x[i];
-            gy[k] = px_y[i];
+            float fy = fl_y[i];
             float sx, sy;
-            if (cam_proj(fl_x[i], fl_y[i], z, &sx, &sy) <= 0.0f) {
+            if (pt_ok[i]) {
+                gx[k] = px_x[i];
+                gy[k] = px_y[i];
+            } else {
+                fy = fy < lim ? lim : fy;
+                cam_proj(fl_x[i], fy, 0.0f, &sx, &sy);
+                gx[k] = clamp_px(sx);
+                gy[k] = clamp_px(sy);
+            }
+            if (cam_proj(fl_x[i], fy, z, &sx, &sy) <= 0.0f) {
                 sx = gx[k];
                 sy = gy[k];
             }
@@ -1021,6 +1453,9 @@ static void draw_buildings_3d(const vec_geom_t *g, const map_view_t *v)
             int j = (k + 1) % n;
             rd_line(rx[k], ry[k], rx[j], ry[j], 1, edge);
         }
+    }
+    while (ti < ntree) {
+        draw_tree(&trees[ti++]);
     }
 }
 
@@ -1072,9 +1507,127 @@ static void draw_dashed(const vec_geom_t *g, int cls, int w, uint16_t c, uint16_
     }
 }
 
+/* ---------- 第三人称：按真实宽度画路面 ---------- */
+
+#define ROUTE_W_M 2.6f
+#define CHEV_RANGE_M 160.0f
+
+static bool turn_ok;
+static float turn_e;
+static float turn_n;
+
+/* 路面半宽（平面像素）：普通 2.5D 用屏幕线宽 w_px，第三人称过渡到真实宽度 width_m */
+static inline float world_halfw(float width_m, int w_px)
+{
+    return ((float)w_px + (width_m * cam.inv - (float)w_px) * cam.chase) * 0.5f;
+}
+
+/* 一段路面：近处画有透视的四边形加圆接头，远处窄到几像素就退回画线 */
+static void road_piece(float ax, float ay, float bx, float by, float hw, uint16_t c)
+{
+    if (ay > cam.far_fy && by > cam.far_fy) {
+        return;
+    }
+    float near = ay < by ? ay : by;
+    float sw = 2.0f * hw * depth_k(near);
+    if (sw < 3.0f) {
+        seg_flat(ax, ay, bx, by, (int)(2.0f * hw + 0.5f), c);
+        return;
+    }
+    float x0, y0, x1, y1;
+    if (cam_proj(ax, ay, 0.0f, &x0, &y0) > 0.0f && cam_proj(bx, by, 0.0f, &x1, &y1) > 0.0f) {
+        float pad = sw * 0.6f;
+        if ((x0 < -pad && x1 < -pad) || (x0 > VIEW_W + pad && x1 > VIEW_W + pad) ||
+            (y0 < -pad && y1 < -pad) || (y0 > VIEW_H + pad && y1 > VIEW_H + pad)) {
+            return;
+        }
+    }
+    quad_flat(ax, ay, bx, by, hw, c);
+    disk_flat(ax, ay, hw, c);
+    disk_flat(bx, by, hw, c);
+}
+
+static void draw_roads_world(const vec_geom_t *g, int cls, float width_m, int w_px, uint16_t c)
+{
+    float hw = world_halfw(width_m, w_px);
+    for (int r = 0; r < g->nroad; r++) {
+        const vec_road_t *road = &g->roads[r];
+        if (road->cls != cls || !vis[r]) {
+            continue;
+        }
+        int b = road->begin;
+        for (int k = 1; k < road->n; k++) {
+            road_piece(fl_x[b + k - 1], fl_y[b + k - 1], fl_x[b + k], fl_y[b + k], hw, c);
+        }
+    }
+}
+
+/* 路中间的虚线，只画近处 */
+static void draw_lane_marks(const vec_geom_t *g, int cls, uint16_t c)
+{
+    if (cam.chase < 0.6f) {
+        return;
+    }
+    const float dash = 3.0f * cam.inv;
+    const float period = 9.0f * cam.inv;
+    const float hw = 0.08f * cam.inv;
+    const float range = 140.0f * cam.inv;
+    for (int r = 0; r < g->nroad; r++) {
+        const vec_road_t *road = &g->roads[r];
+        if (road->cls != cls || !vis[r]) {
+            continue;
+        }
+        float phase = 0.0f;
+        int b = road->begin;
+        for (int k = 1; k < road->n; k++) {
+            float ax = fl_x[b + k - 1], ay = fl_y[b + k - 1];
+            float bx = fl_x[b + k], by = fl_y[b + k];
+            float dx = bx - ax;
+            float dy = by - ay;
+            float len = sqrtf(dx * dx + dy * dy);
+            if (len < 0.01f) {
+                continue;
+            }
+            bool skip = (ay > range && by > range) || (ay < cam.near_fy && by < cam.near_fy) ||
+                        (ax > range && bx > range) || (ax < -range && bx < -range);
+            if (!skip) {
+                for (float s = -phase; s < len; s += period) {
+                    float s0 = s < 0.0f ? 0.0f : s;
+                    float s1 = s + dash > len ? len : s + dash;
+                    if (s1 <= s0) {
+                        continue;
+                    }
+                    float y0 = ay + dy * s0 / len;
+                    if (y0 > range) {
+                        continue;
+                    }
+                    quad_flat(ax + dx * s0 / len, y0, ax + dx * s1 / len, ay + dy * s1 / len, hw, c);
+                }
+            }
+            phase = fmodf(phase + len, period);
+        }
+    }
+}
+
+/* 路线上的行进箭头（世界坐标，米），ue/un 是前进方向 */
+static void draw_chevron(float e, float n, float ue, float un, uint16_t c)
+{
+    static const float shape[6][2] = {{0.0f, 0.8f},  {0.9f, -0.1f},  {0.9f, -0.55f},
+                                      {0.0f, 0.3f},  {-0.9f, -0.55f}, {-0.9f, -0.1f}};
+    float px[6];
+    float py[6];
+    for (int i = 0; i < 6; i++) {
+        float lat = shape[i][0];
+        float fwd = shape[i][1];
+        to_flat(e + ue * fwd + un * lat, n + un * fwd - ue * lat, &px[i], &py[i]);
+    }
+    poly_flat(px, py, 6, c);
+}
+
 /* 路线：找离观察点最近的线段，之前的算已走 */
 static void draw_route(const vec_geom_t *g, const map_view_t *v, int w)
 {
+    turn_ok = false;
     int best_r = -1;
     int best_k = 0;
     float best_t = 0.0f;
@@ -1115,8 +1668,10 @@ static void draw_route(const vec_geom_t *g, const map_view_t *v, int w)
     const vec_road_t *sr = &g->roads[best_r];
     int ia = sr->begin + best_k - 1;
     int ib = sr->begin + best_k;
-    float split_fx = fl_x[ia] + (float)(fl_x[ib] - fl_x[ia]) * best_t;
-    float split_fy = fl_y[ia] + (float)(fl_y[ib] - fl_y[ia]) * best_t;
+    float split_fx = fl_x[ia] + (fl_x[ib] - fl_x[ia]) * best_t;
+    float split_fy = fl_y[ia] + (fl_y[ib] - fl_y[ia]) * best_t;
+    bool world = cam.chase > 0.0f;
+    float hw = world_halfw(ROUTE_W_M, w);
 
     for (int pass = 0; pass < 4; pass++) {
         bool walked_pass = pass < 2;
@@ -1126,6 +1681,7 @@ static void draw_route(const vec_geom_t *g, const map_view_t *v, int w)
         }
         uint16_t c = walked_pass ? (casing ? pal->walked_case : pal->walked) : (casing ? pal->route_case : pal->route);
         int lw = casing ? w + 2 : w;
+        float lhw = casing ? hw + world_halfw(0.6f, 2) : hw;
         for (int r = 0; r < g->nroad; r++) {
             const vec_road_t *road = &g->roads[r];
             if (road->cls != CLS_ROUTE || !vis[r]) {
@@ -1135,17 +1691,185 @@ static void draw_route(const vec_geom_t *g, const map_view_t *v, int w)
             for (int k = 1; k < road->n; k++) {
                 bool before = r < best_r || (r == best_r && k < best_k);
                 bool at = r == best_r && k == best_k;
+                float ax = fl_x[b + k - 1], ay = fl_y[b + k - 1], bx = fl_x[b + k], by = fl_y[b + k];
                 if (at) {
                     if (walked_pass) {
-                        seg_flat(fl_x[b + k - 1], fl_y[b + k - 1], split_fx, split_fy, lw, c);
+                        bx = split_fx;
+                        by = split_fy;
                     } else {
-                        seg_flat(split_fx, split_fy, fl_x[b + k], fl_y[b + k], lw, c);
+                        ax = split_fx;
+                        ay = split_fy;
                     }
-                } else if (before == walked_pass) {
+                } else if (before != walked_pass) {
+                    continue;
+                }
+                if (world) {
+                    road_piece(ax, ay, bx, by, lhw, c);
+                } else if (at) {
+                    seg_flat(ax, ay, bx, by, lw, c);
+                } else {
                     seg(b + k - 1, b + k, lw, c);
                 }
             }
         }
+    }
+
+    /* 沿路线往前走：找下一个路口的位置，第三人称时顺路画行进箭头 */
+    const vec_pt_t *pa = &g->pts[ia];
+    const vec_pt_t *pb = &g->pts[ib];
+    float pe = (float)pa->e + (float)(pb->e - pa->e) * best_t;
+    float pn = (float)pa->n + (float)(pb->n - pa->n) * best_t;
+    bool chev = cam.chase > 0.6f;
+    const float gap = 7.0f;
+    float next_chev = gap - fmodf(v->anim * 6.0f, gap);
+    float walked = 0.0f;
+    int r = best_r;
+    int k = best_k;
+    while (r < g->nroad && walked < 6000.0f) {
+        const vec_road_t *road = &g->roads[r];
+        if (road->cls != CLS_ROUTE) {
+            r++;
+            k = 0;
+            continue;
+        }
+        for (; k < road->n; k++) {
+            const vec_pt_t *q = &g->pts[road->begin + k];
+            float de = (float)q->e - pe;
+            float dn = (float)q->n - pn;
+            float len = sqrtf(de * de + dn * dn);
+            if (len > 0.01f) {
+                float ue = de / len;
+                float un = dn / len;
+                while (chev && next_chev <= walked + len && next_chev < CHEV_RANGE_M) {
+                    float s = next_chev - walked;
+                    draw_chevron(pe + ue * s, pn + un * s, ue, un, pal->route_case);
+                    next_chev += gap;
+                }
+                if (!turn_ok && v->turn_m >= 0.0f && v->turn_m <= walked + len) {
+                    float s = v->turn_m - walked;
+                    turn_e = pe + ue * s;
+                    turn_n = pn + un * s;
+                    turn_ok = true;
+                }
+            }
+            walked += len;
+            pe = (float)q->e;
+            pn = (float)q->n;
+            if ((turn_ok || v->turn_m < 0.0f) && (!chev || next_chev >= CHEV_RANGE_M)) {
+                return;
+            }
+        }
+        r++;
+        k = 0;
+    }
+}
+
+/* 下一个路口上方的光柱，像游戏里的任务点 */
+static void draw_beacon(void)
+{
+    if (!turn_ok || cam.chase < 0.3f) {
+        return;
+    }
+    float fx;
+    float fy;
+    to_flat(turn_e, turn_n, &fx, &fy);
+    if (fy > cam.far_fy) {
+        return;
+    }
+    float gx, gy, tx, ty;
+    float k0 = cam_proj(fx, fy, 0.0f, &gx, &gy);
+    float k1 = cam_proj(fx, fy, 10.0f * cam.inv, &tx, &ty);
+    if (k0 <= 0.0f || k1 <= 0.0f) {
+        return;
+    }
+    uint16_t c = pal->panel_hi;
+    disk_flat(fx, fy, 1.6f * cam.inv, c);
+    int w = (int)(0.7f * cam.inv * k0 + 0.5f);
+    w = w < 2 ? 2 : (w > 16 ? 16 : w);
+    int x = (int)lroundf(gx);
+    int y0 = (int)lroundf(ty);
+    int y1 = (int)lroundf(gy);
+    for (int y = y0; y <= y1; y++) {
+        int a = 60 + 140 * (y - y0) / (y1 - y0 + 1);
+        hspan_blend(y, x - w / 2, x + w / 2, c, (uint8_t)a);
+    }
+    int s = (int)(1.6f * cam.inv * k1 + 0.5f);
+    s = s < 5 ? 5 : (s > 16 ? 16 : s);
+    int dx[4] = {x, x + s, x, x - s};
+    int dy[4] = {y0 - 2 * s, y0 - s, y0, y0 - s};
+    fill_poly(dx, dy, 4, rd_rgb(255, 255, 255));
+    int ix[4] = {x, x + s - 2, x, x - s + 2};
+    int iy[4] = {y0 - 2 * s + 2, y0 - s, y0 - 2, y0 - s};
+    fill_poly(ix, iy, 4, c);
+}
+
+bool rd_turn_point(float *east, float *north)
+{
+    if (!turn_ok) {
+        return false;
+    }
+    *east = turn_e;
+    *north = turn_n;
+    return true;
+}
+
+/* 第三人称的车标：贴地的立体箭头，带影子 */
+void rd_player(const map_view_t *v)
+{
+    static const float base[4][2] = {{0.0f, 1.7f}, {0.95f, -0.9f}, {0.0f, -0.35f}, {-0.95f, -0.9f}};
+    float a = v->arrow_deg * (float)M_PI / 180.0f;
+    float c = cosf(a);
+    float s = sinf(a);
+    float fx[4], fy[4], sx[4], sy[4];
+    int gx[4], gy[4], tx[4], ty[4];
+    float zt = 0.35f * cam.inv;
+    for (int i = 0; i < 4; i++) {
+        float x = base[i][0] * cam.inv;
+        float y = base[i][1] * cam.inv;
+        fx[i] = x * c + y * s;
+        fy[i] = -x * s + y * c;
+        sx[i] = fx[i] + 0.3f * cam.inv;
+        sy[i] = fy[i] - 0.3f * cam.inv;
+    }
+    poly_flat(sx, sy, 4, blend(pal->ground, 0, 90));
+    for (int i = 0; i < 4; i++) {
+        float px, py;
+        if (cam_proj(fx[i], fy[i], 0.0f, &px, &py) <= 0.0f) {
+            return;
+        }
+        gx[i] = clamp_px(px);
+        gy[i] = clamp_px(py);
+        if (cam_proj(fx[i], fy[i], zt, &px, &py) <= 0.0f) {
+            return;
+        }
+        tx[i] = clamp_px(px);
+        ty[i] = clamp_px(py);
+    }
+    uint16_t body = pal->dark ? rd_rgb(255, 255, 255) : rd_rgb(36, 104, 250);
+    uint16_t side = pal->dark ? rd_rgb(150, 156, 170) : rd_rgb(20, 62, 160);
+    uint16_t edge = pal->dark ? rd_rgb(10, 12, 18) : rd_rgb(255, 255, 255);
+    long area2 = 0;
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) & 3;
+        area2 += (long)gx[i] * gy[j] - (long)gx[j] * gy[i];
+    }
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) & 3;
+        int qx[4] = {gx[i], gx[j], tx[j], tx[i]};
+        int qy[4] = {gy[i], gy[j], ty[j], ty[i]};
+        long qa = 0;
+        for (int q = 0; q < 4; q++) {
+            int p = (q + 1) & 3;
+            qa += (long)qx[q] * qy[p] - (long)qx[p] * qy[q];
+        }
+        if ((qa > 0) == (area2 > 0) && qa != 0) {
+            fill_poly(qx, qy, 4, side);
+        }
+    }
+    fill_poly(tx, ty, 4, body);
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) & 3;
+        rd_line(tx[i], ty[i], tx[j], ty[j], 2, edge);
     }
 }
 
@@ -1237,6 +1961,13 @@ static void place_pois(const vec_geom_t *g, const map_view_t *v, const rect_t *a
     rect_t me = {v->cx - 16, v->cy - 18, v->cx + 16, v->cy + 18};
     taken.used[taken.n++] = me;
 
+    /* 第三人称时图标立在离地几米的杆子上，远处的也要显示 */
+    float lift = 2.6f * cam.chase;
+    float kmin_icon = 0.4f + (cam.d / cam.inv / 220.0f - 0.4f) * cam.chase;
+    float kmin_name = 0.4f + (cam.d / cam.inv / 120.0f - 0.4f) * cam.chase;
+    float kmin_label = 0.55f + (cam.d / cam.inv / 300.0f - 0.55f) * cam.chase;
+    uint16_t stalk = pal->dark ? rd_rgb(200, 206, 216) : rd_rgb(90, 96, 108);
+
     /* 浮层是半透明的，图标叠在下面也看得见，所以图标不做避让；低优先级先画，重要的盖在上面 */
     for (int prio = 3; prio >= 0; prio--) {
         for (int i = 0; i < g->npoi && placed < MAX_ICONS; i++) {
@@ -1246,12 +1977,17 @@ static void place_pois(const vec_geom_t *g, const map_view_t *v, const rect_t *a
             }
             int x;
             int y;
-            float k = world_to_screen((float)p->e, (float)p->n, &x, &y);
-            if (k < 0.4f) {
+            float k = world_to_screen_z((float)p->e, (float)p->n, lift, &x, &y);
+            if (k < kmin_icon) {
                 continue;
             }
             if (x < -8 || x > VIEW_W + 8 || y < -8 || y > VIEW_H + 8) {
                 continue;
+            }
+            int gx;
+            int gy;
+            if (cam.chase > 0.5f && world_to_screen((float)p->e, (float)p->n, &gx, &gy) > 0.0f && gy - y > 10) {
+                rd_line(gx, gy, x, y, 1, stalk);
             }
             bool big = (p->flags & 1) != 0 && (p->type == POI_LIGHT || p->type == POI_CAMERA);
             rd_poi_icon(x, y, p->type, p->value, big);
@@ -1270,8 +2006,8 @@ static void place_pois(const vec_geom_t *g, const map_view_t *v, const rect_t *a
             }
             int x;
             int y;
-            float k = world_to_screen((float)p->e, (float)p->n, &x, &y);
-            if (k < 0.4f) {
+            float k = world_to_screen_z((float)p->e, (float)p->n, lift, &x, &y);
+            if (k < kmin_name) {
                 continue;
             }
             if (x < 8 || x > VIEW_W - 8 || y < 8 || y > VIEW_H - 8) {
@@ -1306,7 +2042,7 @@ static void place_pois(const vec_geom_t *g, const map_view_t *v, const rect_t *a
         const vec_label_t *l = &g->labels[i];
         int x;
         int y;
-        if (world_to_screen((float)l->e, (float)l->n, &x, &y) < 0.55f) {
+        if (world_to_screen((float)l->e, (float)l->n, &x, &y) < kmin_label) {
             continue;
         }
         int w = label_width(l->name);
@@ -1336,6 +2072,7 @@ void rd_map(const vec_geom_t *g, const map_view_t *v, const rect_t *avoid, int n
             int *nlabels)
 {
     *nlabels = 0;
+    turn_ok = false;
     rd_fill(pal->ground);
     if (g == NULL || !g->ok || px_x == NULL) {
         return;
@@ -1356,33 +2093,59 @@ void rd_map(const vec_geom_t *g, const map_view_t *v, const rect_t *avoid, int n
     int w_stream = zoom_w(z, 2.0f, 1);
 
     draw_areas(g, CLS_BLOCK, pal->block, pal->block, false, 0);
-    draw_areas(g, CLS_PARK, pal->park, pal->park, !pal->dark && v->mpp < 2.5f, pal->tree);
-    draw_areas(g, CLS_WATER, pal->water, pal->water, false, 0);
+    bool chase = cam.chase > 0.5f;
+    draw_areas(g, CLS_GRASS, pal->park, pal->park, false, 0);
+    draw_areas(g, CLS_PARK, pal->park, pal->park, !pal->dark && v->mpp < 2.5f && !chase, pal->tree);
+    draw_areas(g, CLS_WOOD, blend(pal->park, pal->tree, 110), blend(pal->park, pal->tree, 110),
+               !pal->dark && v->mpp < 2.5f && !chase, pal->tree);
+    draw_areas(g, CLS_WATER, pal->water, chase ? blend(pal->water, pal->ground, 110) : pal->water, false, 0);
     bool buildings_3d = cam.tilted && v->mpp < 3.2f;
     if (v->mpp < 3.2f && !buildings_3d) {
         draw_areas(g, CLS_BUILDING, pal->building, v->mpp < 1.8f ? pal->building_edge : pal->building, false, 0);
     }
-    draw_lines(g, CLS_STREAM, w_stream, pal->stream);
     draw_dashed(g, CLS_RAIL, 3, pal->rail, pal->ground);
-    if (v->mpp < 2.5f) {
-        draw_lines(g, CLS_PATH, 1, pal->path);
+    if (cam.chase > 0.0f) {
+        /* 第三人称：路面按真实宽度（米）画，带路肩和中线 */
+        /* 小河、水渠按 8 米画，岸边压一道深色 */
+        draw_roads_world(g, CLS_STREAM, 9.5f, w_stream + 1, blend(pal->stream, pal->ground, 110));
+        draw_roads_world(g, CLS_STREAM, 8.0f, w_stream, pal->stream);
+        draw_roads_world(g, CLS_PATH, 1.6f, 1, pal->path);
+        draw_roads_world(g, CLS_MINOR, 4.0f, w_minor + 2, pal->minor_case);
+        draw_roads_world(g, CLS_STREET, 6.8f, w_street + 2, pal->street_case);
+        draw_roads_world(g, CLS_MAJOR, 10.0f, w_major + 2, pal->major_case);
+        draw_roads_world(g, CLS_HIGHWAY, 13.0f, w_hw + 2, pal->highway_case);
+        draw_roads_world(g, CLS_MINOR, 3.4f, w_minor, pal->minor);
+        draw_roads_world(g, CLS_STREET, 6.0f, w_street, pal->street);
+        draw_roads_world(g, CLS_MAJOR, 9.0f, w_major, pal->major);
+        draw_roads_world(g, CLS_HIGHWAY, 12.0f, w_hw, pal->highway);
+        draw_roads_world(g, CLS_CYCLE, 2.0f, w_minor > 2 ? w_minor : 2, pal->cycle);
+        uint16_t mark = pal->dark ? rd_rgb(150, 150, 140) : rd_rgb(255, 255, 255);
+        draw_lane_marks(g, CLS_STREET, pal->street_case);
+        draw_lane_marks(g, CLS_MAJOR, mark);
+        draw_lane_marks(g, CLS_HIGHWAY, mark);
+    } else {
+        draw_lines(g, CLS_STREAM, w_stream, pal->stream);
+        if (v->mpp < 2.5f) {
+            draw_lines(g, CLS_PATH, 1, pal->path);
+        }
+        if (v->mpp < 2.2f) {
+            draw_lines(g, CLS_MINOR, w_minor + 2, pal->minor_case);
+        }
+        draw_lines(g, CLS_STREET, w_street + 2, pal->street_case);
+        draw_lines(g, CLS_MAJOR, w_major + 2, pal->major_case);
+        draw_lines(g, CLS_HIGHWAY, w_hw + 2, pal->highway_case);
+        draw_lines(g, CLS_MINOR, w_minor, pal->minor);
+        draw_lines(g, CLS_STREET, w_street, pal->street);
+        draw_lines(g, CLS_MAJOR, w_major, pal->major);
+        draw_lines(g, CLS_HIGHWAY, w_hw, pal->highway);
+        draw_lines(g, CLS_CYCLE, w_minor > 2 ? w_minor : 2, pal->cycle);
     }
-    if (v->mpp < 2.2f) {
-        draw_lines(g, CLS_MINOR, w_minor + 2, pal->minor_case);
-    }
-    draw_lines(g, CLS_STREET, w_street + 2, pal->street_case);
-    draw_lines(g, CLS_MAJOR, w_major + 2, pal->major_case);
-    draw_lines(g, CLS_HIGHWAY, w_hw + 2, pal->highway_case);
-    draw_lines(g, CLS_MINOR, w_minor, pal->minor);
-    draw_lines(g, CLS_STREET, w_street, pal->street);
-    draw_lines(g, CLS_MAJOR, w_major, pal->major);
-    draw_lines(g, CLS_HIGHWAY, w_hw, pal->highway);
-    draw_lines(g, CLS_CYCLE, w_minor > 2 ? w_minor : 2, pal->cycle);
     if (buildings_3d) {
         draw_buildings_3d(g, v);
     }
     draw_haze();
     draw_route(g, v, w_route);
+    draw_beacon();
     if (!v->clean) {
         place_pois(g, v, avoid, navoid, labels, nlabels);
     }
@@ -1588,6 +2351,30 @@ void rd_compass(int cx, int cy, float north_deg)
     int ry = cy - (int)lroundf(py * 3.5f);
     fill_tri(tx, ty, lx, ly, rx, ry, RGB(232, 48, 48));
     fill_tri(bx, by, lx, ly, rx, ry, pal->dark ? RGB(200, 206, 216) : RGB(120, 126, 136));
+}
+
+void rd_tri(int x0, int y0, int x1, int y1, int x2, int y2, uint16_t c)
+{
+    fill_tri(x0, y0, x1, y1, x2, y2, c);
+}
+
+void rd_letter(int x, int y, char ch, int scale, uint16_t c)
+{
+    static const uint8_t kN[5] = {5, 7, 7, 7, 5};
+    static const uint8_t kE[5] = {7, 4, 6, 4, 7};
+    static const uint8_t kS[5] = {7, 4, 7, 1, 7};
+    static const uint8_t kW[5] = {5, 5, 7, 7, 5};
+    const uint8_t *rows = ch == 'N' ? kN : (ch == 'E' ? kE : (ch == 'S' ? kS : (ch == 'W' ? kW : NULL)));
+    if (rows == NULL) {
+        return;
+    }
+    for (int r = 0; r < 5; r++) {
+        for (int col = 0; col < 3; col++) {
+            if (rows[r] & (4 >> col)) {
+                rd_rect(x + col * scale, y + r * scale, scale, scale, c);
+            }
+        }
+    }
 }
 
 void rd_my_arrow(int cx, int cy, float deg)

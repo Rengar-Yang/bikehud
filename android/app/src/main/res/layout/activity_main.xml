@@ -62,11 +62,36 @@
             android:visibility="gone" />
 
         <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/weather"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:background="@drawable/bg_chip"
+            android:elevation="6dp"
+            android:gravity="center_vertical"
+            android:maxWidth="230dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingStart="12dp"
+            android:paddingEnd="14dp"
+            android:textColor="@color/text"
+            android:textSize="13sp"
+            android:visibility="gone" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <LinearLayout
             android:id="@+id/chip"
             android:layout_width="wrap_content"
             android:layout_height="36dp"
-            android:layout_gravity="end"
-            android:layout_marginTop="8dp"
             android:background="@drawable/bg_chip"
             android:elevation="6dp"
             android:gravity="center_vertical"
@@ -88,6 +113,7 @@
                 android:text="码表未连接"
                 android:textColor="@color/text"
                 android:textSize="13sp" />
+        </LinearLayout>
         </LinearLayout>
     </LinearLayout>
 
@@ -329,6 +355,8 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
+            android:maxLines="2"
+            android:ellipsize="end"
             android:textColor="@color/muted"
             android:textSize="12sp"
             android:visibility="gone" />
@@ -338,6 +366,9 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:scrollbars="vertical"
             android:text="未连接码表"
             android:textColor="@color/text2"
             android:textSize="13sp" />

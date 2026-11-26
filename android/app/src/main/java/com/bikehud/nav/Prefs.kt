@@ -13,6 +13,7 @@ object Prefs {
     private const val POI_OFF = "poi_off"
     private const val BUILDINGS = "buildings"
     private const val AMAP_POI = "amap_poi"
+    private const val DEV_MODE = "dev_mode"
 
     fun amapKey(context: Context): String = read(context, AMAP_KEY)
 
@@ -76,6 +77,10 @@ object Prefs {
     fun amapPoi(context: Context): Boolean = sp(context).getBoolean(AMAP_POI, true)
 
     fun setAmapPoi(context: Context, on: Boolean) = sp(context).edit().putBoolean(AMAP_POI, on).apply()
+
+    fun devMode(context: Context): Boolean = sp(context).getBoolean(DEV_MODE, false)
+
+    fun setDevMode(context: Context, on: Boolean) = sp(context).edit().putBoolean(DEV_MODE, on).apply()
 
     private fun sp(context: Context): SharedPreferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 

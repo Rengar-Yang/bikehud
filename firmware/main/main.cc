@@ -75,6 +75,7 @@ static lv_obj_t *map_layer;
 static lv_obj_t *lbl_speed;
 static lv_obj_t *lbl_unit;
 static lv_obj_t *lbl_batt;
+static lv_obj_t *lbl_wx;
 static lv_obj_t *lbl_limit;
 static lv_obj_t *lbl_turn;
 static lv_obj_t *lbl_line1;
@@ -538,7 +539,8 @@ static void build_dash(lv_obj_t *scr)
     dash_batt = make_label(dash, &lv_font_montserrat_14, 0xC8CED8);
     lv_obj_align(dash_batt, LV_ALIGN_TOP_RIGHT, -12, 12);
     dash_wx = make_label(dash, &font_puhui_16_4, 0xC8CED8);
-    lv_obj_align(dash_wx, LV_ALIGN_TOP_MID, 0, 10);
+    /* 速度圆弧顶端在 y=22，天气要贴着屏幕上沿放，不然被圆弧压住 */
+    lv_obj_align(dash_wx, LV_ALIGN_TOP_MID, 0, 0);
 
     dash_arc = lv_arc_create(dash);
     lv_obj_set_size(dash_arc, 176, 176);
@@ -636,6 +638,10 @@ static void build_ui(void)
 
     lbl_batt = make_label(map_layer, &lv_font_montserrat_14, 0xFFFFFF);
     lv_obj_set_pos(lbl_batt, 36, 11);
+
+    lbl_wx = make_label(map_layer, &font_puhui_16_4, 0xE8EBF0);
+    lv_obj_set_width(lbl_wx, 68);
+    lv_label_set_long_mode(lbl_wx, LV_LABEL_LONG_CLIP);
 
     lbl_limit = make_label(map_layer, &lv_font_montserrat_20, 0x141414);
     lv_obj_set_width(lbl_limit, 40);
@@ -962,6 +968,7 @@ typedef struct {
     bool show_limit;
     bool over_limit;
     bool game; /* 第三人称的游戏式布局 */
+    bool wx;   /* 有天气数据，显示天气条 */
 } hud_flags_t;
 
 static void update_pose(const nav_view_t *nav, float speed)
@@ -982,7 +989,9 @@ static void update_pose(const nav_view_t *nav, float speed)
         }
         dt += settings_get(SET_LEAD) / 10.0f;
         float d = speed / 3.6f * dt;
-        float br = (pose_snap ? bearing : disp_b) * (float)M_PI / 180.0f;
+        /* 往前推只为补蓝牙延迟；推太远遇到急弯会冲出路线，最多 12 米，方向用手机给的（已贴路线） */
+        d = d > 12.0f ? 12.0f : d;
+        float br = bearing * (float)M_PI / 180.0f;
         te += d * sinf(br);
         tn += d * cosf(br);
     }
@@ -999,8 +1008,11 @@ static void update_pose(const nav_view_t *nav, float speed)
         float turn = wrap180(bearing - disp_b);
         /* 手机在兜里时朝向会小幅来回摆：小于死区的变化不理会，低速不转 */
         if (speed > 4.0f && fabsf(turn) > 2.5f) {
-            /* 第三人称时视野贴地，朝向抖一点整个画面都在晃，转得更柔 */
-            disp_b += turn * (0.2f - 0.1f * chase_lin);
+            /* 小幅摆动转得柔（第三人称更柔）；真正的转弯和高速时跟得快，免得箭头和路线错开 */
+            float gain = 0.2f - 0.1f * chase_lin;
+            gain += fminf(fabsf(turn) / 120.0f, 0.5f) + fminf(speed / 150.0f, 0.4f);
+            gain = gain > 0.9f ? 0.9f : gain;
+            disp_b += turn * gain;
             if (disp_b < 0.0f) {
                 disp_b += 360.0f;
             } else if (disp_b >= 360.0f) {
@@ -1104,7 +1116,11 @@ static void render_map_page(const nav_view_t *nav, const hud_flags_t *hf, const 
         avoid[na++] = {22, 2, 218, 22};
         avoid[na++] = {4, 200, 150, 236};
         avoid[na++] = {156, 156, 236, 236};
-        avoid[na++] = {208, 24, 236, 40};
+        if (hf->wx) {
+            avoid[na++] = {156, 24, 236, 66};
+        } else {
+            avoid[na++] = {208, 24, 236, 40};
+        }
         if (hf->show_turn) {
             avoid[na++] = {4, 26, 154, 74};
         }
@@ -1118,7 +1134,7 @@ static void render_map_page(const nav_view_t *nav, const hud_flags_t *hf, const 
             avoid[na++] = {200, 128, 236, 160};
         }
     } else {
-        avoid[na++] = {76, 2, 164, 64};
+        avoid[na++] = {76, 2, 164, (int16_t)(hf->wx ? 90 : 64)};
         avoid[na++] = {6, 6, 66, 30};
         avoid[na++] = {4, 190, 236, 238};
         avoid[na++] = {8, 36, 32, 60};
@@ -1144,6 +1160,8 @@ static void render_map_page(const nav_view_t *nav, const hud_flags_t *hf, const 
         rd_map(geom, &v, avoid, na, labels, nlabels);
         if (chase > 0.5f) {
             rd_player(&v);
+        } else if (v.tilt > 0.05f) {
+            rd_arrow_25d(&v);
         } else {
             rd_my_arrow(v.cx, v.cy, v.arrow_deg);
         }
@@ -1228,7 +1246,13 @@ static void draw_hud_game(const nav_view_t *nav, const hud_flags_t *hf, const pa
                           float speed)
 {
     draw_compass_strip(pal);
-    rd_battery(210, 26, battery_pct, charging, rd_rgb(240, 242, 246));
+    if (hf->wx) {
+        rd_panel(156, 26, 80, 22, 8, pal->panel, pal->panel_alpha);
+        rd_wx_icon(167, 37, nav->wx_kind);
+        rd_battery(212, 54, battery_pct, charging, rd_rgb(240, 242, 246));
+    } else {
+        rd_battery(210, 26, battery_pct, charging, rd_rgb(240, 242, 246));
+    }
     if (hf->show_turn) {
         uint16_t bg = hf->turn_close ? pal->panel_hi : pal->panel;
         rd_panel(4, 26, 150, 48, 10, bg, hf->turn_close ? 235 : pal->panel_alpha);
@@ -1264,7 +1288,12 @@ static void draw_hud(const nav_view_t *nav, const hud_flags_t *hf, const palette
         draw_hud_game(nav, hf, pal, map_pct, speed);
         return;
     }
-    rd_panel(76, 2, 88, 62, 16, pal->panel, pal->panel_alpha);
+    /* 天气接在速度牌下面：一个图标加“气温·几小时后有雨” */
+    rd_panel(76, 2, 88, hf->wx ? 86 : 62, 16, pal->panel, pal->panel_alpha);
+    if (hf->wx) {
+        rd_rect(84, 64, 72, 1, rd_rgb(70, 76, 90));
+        rd_wx_icon(87, 76, nav->wx_kind);
+    }
     rd_panel(6, 6, 60, 24, 9, pal->panel, pal->panel_alpha);
     rd_battery(12, 12, battery_pct, charging, rd_rgb(240, 242, 246));
     rd_panel(4, 190, 232, 48, 14, pal->panel, pal->panel_alpha);
@@ -1354,6 +1383,27 @@ static void update_map_labels(const nav_view_t *nav, const hud_flags_t *hf, cons
     set_text(lbl_speed, buf);
     lv_obj_set_style_text_color(lbl_speed, lv_color_hex(hf->over_limit ? 0xFF4D4D : 0xFFFFFF), 0);
 
+    show(lbl_wx, hf->wx);
+    if (hf->wx) {
+        lv_obj_set_pos(lbl_wx, game ? 176 : 96, game ? 28 : 67);
+        uint8_t rin = nav->wx_rain_in;
+        if (rin == 0) {
+            snprintf(buf, sizeof(buf), "%d°·雨中", nav->wx_temp);
+        } else if (rin <= 12) {
+            snprintf(buf, sizeof(buf), "%d°·%uh雨", nav->wx_temp, (unsigned)rin);
+        } else if (rin == 0xFE) {
+            snprintf(buf, sizeof(buf), "%d°·有雨", nav->wx_temp);
+        } else {
+            snprintf(buf, sizeof(buf), "%d°·无雨", nav->wx_temp);
+        }
+        set_text(lbl_wx, buf);
+        uint32_t col = rin <= 3 ? 0x7CC4FF : 0xE8EBF0;
+        static uint32_t wx_col = 0;
+        if (col != wx_col) {
+            wx_col = col;
+            text_color(lbl_wx, col);
+        }
+    }
     show(lbl_batt, !game);
     if (battery_pct < 0) {
         set_text(lbl_batt, "--");
@@ -1611,6 +1661,7 @@ static void ui_task(void *arg)
             float ts = target_scale(&nav, speed);
             disp_scale += (ts - disp_scale) * 0.2f;
             hf.game = have_geom && ease(chase_lin) > 0.5f;
+            hf.wx = nav.wx_ok;
             render_map_page(&nav, &hf, pal, labels, &nlabels);
             draw_hud(&nav, &hf, pal, nav.map_rx_pct, nav.fresh ? speed : 0.0f);
         }

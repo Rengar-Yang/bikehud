@@ -11,8 +11,8 @@ android {
         applicationId = "com.bikehud.nav"
         minSdk = 26
         targetSdk = 34
-        versionCode = 11
-        versionName = "2.8"
+        versionCode = 12
+        versionName = "2.9"
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
         }

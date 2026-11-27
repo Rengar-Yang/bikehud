@@ -75,6 +75,8 @@ void rd_poi_icon(int x, int y, uint8_t type, uint8_t value, bool big);
 void rd_my_arrow(int cx, int cy, float deg);
 /* 第三人称的立体车标，要在同一帧的 rd_map 之后调用 */
 void rd_player(const map_view_t *v);
+void rd_arrow_25d(const map_view_t *v);
+void rd_wx_icon(int cx, int cy, uint8_t kind);
 /* 本帧 rd_map 找到的下一个路口位置（相对帧中心的米） */
 bool rd_turn_point(float *east, float *north);
 /* 第三人称时的米/像素（观察点处），由相机高度决定 */

@@ -1987,23 +1987,14 @@ bool rd_turn_point(float *east, float *north)
     return true;
 }
 
-/* 第三人称的车标：贴地的立体箭头，带影子 */
-void rd_player(const map_view_t *v)
+/* 立体箭头：fx/fy 是平面坐标下的四个角，zt 是厚度，shadow 是影子偏移，单位都是平面像素 */
+static void arrow_3d(const float *fx, const float *fy, float zt, float shadow)
 {
-    static const float base[4][2] = {{0.0f, 1.7f}, {0.95f, -0.9f}, {0.0f, -0.35f}, {-0.95f, -0.9f}};
-    float a = v->arrow_deg * (float)M_PI / 180.0f;
-    float c = cosf(a);
-    float s = sinf(a);
-    float fx[4], fy[4], sx[4], sy[4];
+    float sx[4], sy[4];
     int gx[4], gy[4], tx[4], ty[4];
-    float zt = 0.35f * cam.inv;
     for (int i = 0; i < 4; i++) {
-        float x = base[i][0] * cam.inv;
-        float y = base[i][1] * cam.inv;
-        fx[i] = x * c + y * s;
-        fy[i] = -x * s + y * c;
-        sx[i] = fx[i] + 0.3f * cam.inv;
-        sy[i] = fy[i] - 0.3f * cam.inv;
+        sx[i] = fx[i] + shadow;
+        sy[i] = fy[i] - shadow;
     }
     poly_flat(sx, sy, 4, blend(pal->ground, 0, 90));
     for (int i = 0; i < 4; i++) {
@@ -2044,6 +2035,91 @@ void rd_player(const map_view_t *v)
     for (int i = 0; i < 4; i++) {
         int j = (i + 1) & 3;
         rd_line(tx[i], ty[i], tx[j], ty[j], 2, edge);
+    }
+}
+
+/* 第三人称的车标：按真实尺寸（米）贴地的立体箭头 */
+void rd_player(const map_view_t *v)
+{
+    static const float base[4][2] = {{0.0f, 1.7f}, {0.95f, -0.9f}, {0.0f, -0.35f}, {-0.95f, -0.9f}};
+    float a = v->arrow_deg * (float)M_PI / 180.0f;
+    float c = cosf(a);
+    float s = sinf(a);
+    float fx[4], fy[4];
+    for (int i = 0; i < 4; i++) {
+        float x = base[i][0] * cam.inv;
+        float y = base[i][1] * cam.inv;
+        fx[i] = x * c + y * s;
+        fy[i] = -x * s + y * c;
+    }
+    arrow_3d(fx, fy, 0.35f * cam.inv, 0.3f * cam.inv);
+}
+
+/* 2.5D 的车标：尺寸按屏幕像素定（和平面箭头一样大），倾斜越多越显出厚度和影子 */
+void rd_arrow_25d(const map_view_t *v)
+{
+    static const float base[4][2] = {{0, 15}, {11, -12}, {0, -6}, {-11, -12}};
+    float a = v->arrow_deg * (float)M_PI / 180.0f;
+    float c = cosf(a);
+    float s = sinf(a);
+    float fx[4], fy[4];
+    for (int i = 0; i < 4; i++) {
+        float x = base[i][0];
+        float y = base[i][1];
+        fx[i] = x * c + y * s;
+        fy[i] = -x * s + y * c;
+    }
+    arrow_3d(fx, fy, 3.0f + 4.0f * cam.tilt, 1.0f + 3.0f * cam.tilt);
+}
+
+/* 天气小图标，约 14 像素见方 */
+void rd_wx_icon(int cx, int cy, uint8_t kind)
+{
+    uint16_t sun = RGB(255, 196, 40);
+    uint16_t cloud = RGB(214, 220, 230);
+    uint16_t dark = RGB(150, 158, 172);
+    uint16_t drop = RGB(90, 170, 255);
+    switch (kind) {
+    case 1: /* 晴 */
+        for (int i = 0; i < 8; i++) {
+            float ang = (float)i * (float)M_PI / 4.0f;
+            rd_line(cx + (int)lroundf(cosf(ang) * 5.0f), cy + (int)lroundf(sinf(ang) * 5.0f),
+                    cx + (int)lroundf(cosf(ang) * 7.0f), cy + (int)lroundf(sinf(ang) * 7.0f), 1, sun);
+        }
+        rd_disk(cx, cy, 3, sun);
+        return;
+    case 2: /* 多云：太阳躲在云后 */
+        rd_disk(cx + 3, cy - 3, 4, sun);
+        break;
+    case 4: /* 雾 */
+        for (int i = -1; i <= 1; i++) {
+            rd_rect(cx - 6, cy + i * 4, 12, 2, dark);
+        }
+        return;
+    default:
+        break;
+    }
+    uint16_t c = (kind == 3 || kind >= 5) ? dark : cloud;
+    rd_disk(cx - 3, cy, 3, c);
+    rd_disk(cx + 1, cy - 2, 4, c);
+    rd_disk(cx + 4, cy + 1, 3, c);
+    rd_rect(cx - 4, cy + 1, 9, 3, c);
+    if (kind >= 5 && kind <= 7) {
+        int n = kind - 3; /* 小雨 2 道，大雨 4 道 */
+        for (int i = 0; i < n; i++) {
+            int x = cx - 4 + i * 8 / (n > 1 ? n - 1 : 1);
+            rd_line(x, cy + 5, x - 1, cy + 8, 1, drop);
+        }
+    } else if (kind == 8) {
+        int bx[4] = {cx, cx - 3, cx, cx - 2};
+        int by[4] = {cy + 4, cy + 7, cy + 7, cy + 10};
+        for (int i = 0; i < 3; i++) {
+            rd_line(bx[i], by[i], bx[i + 1], by[i + 1], 1, sun);
+        }
+    } else if (kind == 9) {
+        rd_disk(cx - 3, cy + 7, 1, RGB(255, 255, 255));
+        rd_disk(cx + 1, cy + 8, 1, RGB(255, 255, 255));
+        rd_disk(cx + 4, cy + 6, 1, RGB(255, 255, 255));
     }
 }
 

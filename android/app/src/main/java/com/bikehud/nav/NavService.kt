@@ -396,6 +396,8 @@ class NavService : Service() {
     private fun steady(here: LatLng, ride: RideRoute?, progress: Progress?): LatLng {
         var point = here
         var target = bearing
+        /* 路线走向本身不抖，跟得快；只有 GPS 方向才需要重平滑 */
+        var gain = 0.35
         if (ride != null && progress != null && progress.offRouteM < 25.0) {
             var along = progress.along
             if (snapEpoch == routeEpoch && snapAlong >= 0 && along < snapAlong && snapAlong - along < 20.0) {
@@ -409,6 +411,7 @@ class NavService : Service() {
             val de = (b.lng - a.lng) * cos(Math.toRadians(a.lat))
             val dn = b.lat - a.lat
             if (de * de + dn * dn > 1e-12) target = (Math.toDegrees(atan2(de, dn)) + 360.0) % 360.0
+            gain = if (simulating) 1.0 else 0.7
         } else {
             snapAlong = -1.0
         }
@@ -419,7 +422,7 @@ class NavService : Service() {
             else -> {
                 var d = (target - prev + 540.0) % 360.0 - 180.0
                 if (abs(d) < 2.0) d = 0.0
-                (prev + d * 0.35 + 360.0) % 360.0
+                (prev + d * gain + 360.0) % 360.0
             }
         }
         return point

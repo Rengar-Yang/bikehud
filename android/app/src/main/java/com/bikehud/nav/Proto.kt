@@ -5,7 +5,7 @@ import java.util.zip.Deflater
 
 /** 和固件 nav_model.cc 同一套小端协议。 */
 object Proto {
-    const val NAV_LEN = 72
+    const val NAV_LEN = 77
     const val FLAG_NIGHT = 0x01
     const val FLAG_OFFROUTE = 0x02
     const val FLAG_SIM = 0x04
@@ -67,7 +67,13 @@ object Proto {
         val nextManeuver: Int = 0,
         val dlPct: Int = 0xFF,
         val signManeuver: Int = 0,
-        val signDist: Int = NONE16
+        val signDist: Int = NONE16,
+        /** 当前坡度百分点，正为上坡；127 表示还不知道。 */
+        val gradePct: Int = 127,
+        /** 0 没有，1 前方上坡，2 前方下坡。 */
+        val aheadKind: Int = 0,
+        val aheadDist: Int = NONE16,
+        val aheadRise: Int = 0
     )
 
     fun nav(n: Nav): ByteArray {
@@ -95,6 +101,10 @@ object Proto {
         out[68] = n.dlPct.coerceIn(0, 255).toByte()
         out[69] = n.signManeuver.coerceIn(0, 255).toByte()
         put16(out, 70, n.signDist.coerceIn(0, NONE16))
+        out[72] = n.gradePct.coerceIn(-40, 127).toByte()
+        out[73] = n.aheadKind.coerceIn(0, 2).toByte()
+        put16(out, 74, n.aheadDist.coerceIn(0, NONE16))
+        out[76] = n.aheadRise.coerceIn(0, 255).toByte()
         return out
     }
 
@@ -152,6 +162,22 @@ object Proto {
     }
 
     fun askSettings(): ByteArray = byteArrayOf(0x08)
+
+    const val SPEAK_START = 0x01
+    const val SPEAK_END = 0x02
+    const val SPEAK_ABORT = 0x04
+
+    /** 一包 Opus。utt 标识这一句，seq 从 0 连续递增，和固件 speak.cc 一致。 */
+    fun speak(utt: Int, flags: Int, seq: Int, opus: ByteArray): ByteArray {
+        val out = ByteArray(6 + opus.size)
+        out[0] = 0x0A
+        out[1] = (utt and 0xff).toByte()
+        out[2] = flags.toByte()
+        put16(out, 3, seq)
+        out[5] = opus.size.coerceIn(0, 255).toByte()
+        if (opus.isNotEmpty()) opus.copyInto(out, 6, 0, out[5].toInt() and 0xff)
+        return out
+    }
 
     /** 天气：当前气温、天气、几小时后下雨（0 正在下，0xFE 今天有雨但不知几点，0xFF 不下）、之后 6 小时。 */
     fun weather(f: Forecast): ByteArray {

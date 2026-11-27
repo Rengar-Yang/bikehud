@@ -8,9 +8,9 @@
 
 static const char *TAG = "set";
 
-static const uint8_t kDefault[SET_COUNT] = {0, 80, 0, 0, 1, 1, 0, 0, 3, 64, 1, 1};
-static const uint8_t kMin[SET_COUNT] = {0, 10, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0};
-static const uint8_t kMax[SET_COUNT] = {0, 100, 2, 1, 1, 1, 1, 1, 6, 192, 1, 1};
+static const uint8_t kDefault[SET_COUNT] = {0, 80, 0, 0, 1, 1, 0, 0, 3, 64, 1, 1, 70};
+static const uint8_t kMin[SET_COUNT] = {0, 10, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0};
+static const uint8_t kMax[SET_COUNT] = {0, 100, 2, 1, 1, 1, 1, 1, 6, 192, 1, 1, 100};
 
 static volatile uint8_t vals[SET_COUNT];
 static volatile bool dirty;

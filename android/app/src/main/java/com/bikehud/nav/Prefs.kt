@@ -106,10 +106,11 @@ object Board {
     const val ZOOM = 9
     const val NAMES = 10
     const val VIEW = 11
-    val KEYS = (1..11).toList()
-    private val DEFAULT = intArrayOf(0, 80, 0, 0, 1, 1, 0, 0, 3, 64, 1, 1)
-    private val MIN = intArrayOf(0, 10, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0)
-    private val MAX = intArrayOf(0, 100, 2, 1, 1, 1, 1, 1, 6, 192, 1, 1)
+    const val VOICE = 12
+    val KEYS = (1..12).toList()
+    private val DEFAULT = intArrayOf(0, 80, 0, 0, 1, 1, 0, 0, 3, 64, 1, 1, 70)
+    private val MIN = intArrayOf(0, 10, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0)
+    private val MAX = intArrayOf(0, 100, 2, 1, 1, 1, 1, 1, 6, 192, 1, 1, 100)
 
     fun default(key: Int) = DEFAULT.getOrElse(key) { 0 }
     fun clamp(key: Int, v: Int) = v.coerceIn(MIN.getOrElse(key) { 0 }, MAX.getOrElse(key) { 255 })

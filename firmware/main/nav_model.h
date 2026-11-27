@@ -60,6 +60,11 @@ typedef struct {
     int8_t wx_tmax;
     uint8_t wx_wind;    /* 风力等级 */
     uint8_t wx_hours[6][2]; /* 之后 6 小时：天气种类、气温（+128 偏移） */
+    /* 坡度。grade_pct 127 表示未知，正数上坡；ahead_kind 1 上坡 2 下坡 */
+    int8_t grade_pct;
+    uint8_t ahead_kind;
+    uint16_t ahead_dist;
+    uint8_t ahead_rise;
 } nav_view_t;
 
 enum {

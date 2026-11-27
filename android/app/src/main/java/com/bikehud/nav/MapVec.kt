@@ -120,11 +120,10 @@ object MapVec {
         var shapes = 0
         var points = 0
 
-        val route3 = routeShapes(route, riderAlong, center, kx, ky)
-        for (pts in route3) {
-            if (points + pts.size / 2 > ROUTE_PTS) break
-            points += emitShape(buf, OsmStore.CLS_ROUTE, pts)
-            shapes += (pts.size / 2 + 253) / 254
+        for (piece in routePieces(route, riderAlong, center, kx, ky)) {
+            if (points + piece.pts.size / 2 > ROUTE_PTS) break
+            points += emitShape(buf, piece.cls, piece.pts)
+            shapes += (piece.pts.size / 2 + 253) / 254
         }
 
         cands.sortBy { it.score }
@@ -273,42 +272,79 @@ object MapVec {
 
     private val NAMED = setOf(Poi.SUBWAY, Poi.MARKET, Poi.HOSPITAL, Poi.SIGHT, Poi.SCHOOL, Poi.STORE, Poi.BUS, Poi.TOILET, Poi.FUEL)
 
-    private fun routeShapes(route: RideRoute?, riderAlong: Double, center: LatLng, kx: Double, ky: Double): List<IntArray> {
+    private class Piece(val cls: Int, val pts: IntArray)
+
+    /** 路线按坡度拆成几段。没有高程时整段仍是普通路线色。 */
+    private fun routePieces(route: RideRoute?, riderAlong: Double, center: LatLng, kx: Double, ky: Double): List<Piece> {
         if (route == null || route.points.size < 2 || route.cum.size < 2) return emptyList()
         val from = (riderAlong - 1500.0).coerceAtLeast(0.0)
         val limit = 9000.0
+        val along = ArrayList<Double>()
         val es = ArrayList<Double>()
         val ns = ArrayList<Double>()
-        fun add(p: LatLng) {
+        fun add(a: Double, p: LatLng) {
+            along.add(a)
             es.add((p.lng - center.lng) * kx)
             ns.add((p.lat - center.lat) * ky)
         }
-        add(route.pose(from).first)
+        add(from, route.pose(from).first)
         for (i in route.points.indices) {
-            if (route.cum[i] > from) add(route.points[i])
+            if (route.cum[i] > from) add(route.cum[i], route.points[i])
         }
-        val out = ArrayList<IntArray>()
+        val out = ArrayList<Piece>()
         var i = 0
         val n = es.size
         val ea = es.toDoubleArray()
         val na = ns.toDoubleArray()
+        val grade = route.grade
         while (i < n) {
             while (i < n && !inside(ea[i], na[i], limit)) i++
             if (i >= n) break
             val start = (i - 1).coerceAtLeast(0)
             while (i < n && inside(ea[i], na[i], limit)) i++
             val end = (i + 1).coerceAtMost(n)
-            if (end - start >= 2) {
-                var eps = 1.5
-                var pts = quantize(simplify(ea, na, start, end, eps))
-                while (pts.size / 2 > ROUTE_PTS && eps < 40) {
-                    eps *= 2
-                    pts = quantize(simplify(ea, na, start, end, eps))
-                }
-                if (pts.size >= 4) out.add(pts)
-            }
+            if (end - start >= 2) emitRuns(out, ea, na, along, start, end, grade)
         }
         return out
+    }
+
+    private fun emitRuns(
+        out: ArrayList<Piece>,
+        ea: DoubleArray,
+        na: DoubleArray,
+        along: ArrayList<Double>,
+        start: Int,
+        end: Int,
+        grade: GradeProfile?
+    ) {
+        var run = start
+        var cls = routeCls(grade, along[start])
+        for (k in start + 1 until end) {
+            val c = routeCls(grade, along[k])
+            if (c != cls) {
+                pushPiece(out, ea, na, run, k + 1, cls)
+                run = k
+                cls = c
+            }
+        }
+        pushPiece(out, ea, na, run, end, cls)
+    }
+
+    private fun routeCls(grade: GradeProfile?, along: Double) = when (grade?.kindAt(along)) {
+        Grade.UP -> OsmStore.CLS_CLIMB
+        Grade.DOWN -> OsmStore.CLS_DESCEND
+        else -> OsmStore.CLS_ROUTE
+    }
+
+    private fun pushPiece(out: ArrayList<Piece>, ea: DoubleArray, na: DoubleArray, start: Int, end: Int, cls: Int) {
+        if (end - start < 2) return
+        var eps = 1.5
+        var pts = quantize(simplify(ea, na, start, end, eps))
+        while (pts.size / 2 > ROUTE_PTS && eps < 40) {
+            eps *= 2
+            pts = quantize(simplify(ea, na, start, end, eps))
+        }
+        if (pts.size >= 4) out.add(Piece(cls, pts))
     }
 
     /** 超过 255 点的折线拆成首尾相接的几段；返回写入的点数。 */

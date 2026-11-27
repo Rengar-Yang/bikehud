@@ -20,7 +20,8 @@ enum {
     SET_ZOOM = 9,     /* 缩放 ×64，24..192 */
     SET_NAMES = 10,   /* 0/1 显示地名 */
     SET_VIEW = 11,    /* 0 平面 1 2.5D */
-    SET_COUNT = 12,
+    SET_VOICE = 12,   /* 喇叭音量 0..100，0 为关 */
+    SET_COUNT = 13,
 };
 
 void settings_init(void);

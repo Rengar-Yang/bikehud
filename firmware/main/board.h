@@ -15,6 +15,10 @@
 #define PIN_ZOOM_IN GPIO_NUM_10
 #define PIN_ZOOM_OUT GPIO_NUM_39
 #define PIN_CHARGE GPIO_NUM_9
+/* 和小智同一路 I2S 喇叭，无独立音频芯片 */
+#define PIN_SPK_BCLK GPIO_NUM_15
+#define PIN_SPK_LRCK GPIO_NUM_16
+#define PIN_SPK_DOUT GPIO_NUM_7
 
 #define LCD_W 240
 #define LCD_H 240
@@ -22,7 +26,7 @@
 #define VIEW_H 240
 
 #define FW_VER_MAJOR 2
-#define FW_VER_MINOR 0
+#define FW_VER_MINOR 3
 
 /* 一帧地图：道路、街区、水系、建筑、地名和兴趣点。都在 PSRAM 里。 */
 #define VEC_MAX_PTS 20000
@@ -49,6 +53,9 @@
 #define CLS_STREAM 15
 #define CLS_WOOD 16  /* 树林：成片种树 */
 #define CLS_GRASS 17 /* 草地、球场：不种树 */
+/* 路线上的上坡、下坡。必须小于 CLS_LABEL，解析时按折线读 */
+#define CLS_CLIMB 18
+#define CLS_DESCEND 19
 #define CLS_LABEL 20
 #define CLS_POI 21
 /* 带高度的建筑：cls, 高度(米), n, 点... ；解析后按 CLS_BUILDING 存 */

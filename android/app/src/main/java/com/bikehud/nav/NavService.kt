@@ -56,6 +56,10 @@ object NavState {
     @Volatile var lightsLeft = 0
     @Volatile var limit = 0
     @Volatile var camDist = -1
+    /** 当前坡度百分点，正为上坡；127 表示还不知道。 */
+    @Volatile var gradePct = 127
+    @Volatile var aheadKind = 0
+    @Volatile var aheadDist = -1
     @Volatile var settingsSeq = 0
     @Volatile var weather: Forecast? = null
 
@@ -79,6 +83,7 @@ object NavState {
 class NavService : Service() {
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private lateinit var ble: BleLink
+    private lateinit var speech: Speech
     private var loop: Job? = null
     private var mapJob: Job? = null
     private var routeJob: Job? = null
@@ -130,6 +135,22 @@ class NavService : Service() {
     @Volatile private var dlPct = 0xFF
     private var tripTotal = 0.0
     private var lastPm = 0
+    private var speakEpoch = -1
+    private var spokeArrive = false
+    private var spokeOffAt = 0L
+    private var offAnnounced = false
+    private var spokenTurnAt = -1
+    private var spokenBand = -1
+    private var spokenCamAt = -1
+    private var speakProblemPosted = false
+    private var spokenStraightAt = -1
+    private var straightSaidAlong = -1.0
+    private var spokenGradeAt = -1
+    private var spokenGradeBand = -1
+    private var spokeAscent = false
+    private var altAlong = -1.0
+    private var altM = Double.NaN
+    private var gpsGrade = 127
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -138,6 +159,8 @@ class NavService : Service() {
         running = true
         OsmStore.init(applicationContext)
         ble = BleLink(applicationContext, ::postBle, ::onNotify, ::onReady)
+        speech = Speech(applicationContext, ble)
+        speech.start()
         startInForeground("准备导航")
         val pm = getSystemService(PowerManager::class.java)
         wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bikehud:nav").apply { acquire() }
@@ -189,6 +212,7 @@ class NavService : Service() {
 
     override fun onDestroy() {
         running = false
+        if (::speech.isInitialized) speech.stop()
         loop?.cancel()
         mapJob?.cancel()
         routeJob?.cancel()
@@ -369,6 +393,7 @@ class NavService : Service() {
             matchEpoch = -1
         }
         riderAlong = progress?.along ?: 0.0
+        if (!simulating) noteAltitude(loc)
         val shown = steady(here, ride, progress)
         if (ble.ready.get() && ble.mtu >= Proto.NAV_LEN + 3) {
             try {
@@ -500,6 +525,8 @@ class NavService : Service() {
                 route = built
                 features = feats
                 routeEpoch++
+                gpsGrade = 127
+                altAlong = -1.0
                 if (simulating) simAlong = 0.0
                 replanAt = SystemClock.elapsedRealtime()
                 val km = built.distanceM / 1000.0
@@ -507,6 +534,16 @@ class NavService : Service() {
                 featureAt = 0L
                 val main = Handler(Looper.getMainLooper())
                 main.post { routeListener?.invoke(built) }
+                try {
+                    built.grade = Grade.load(built)
+                    if (built.grade != null) {
+                        mapForce = true
+                        val up = built.grade?.ascentM ?: 0
+                        if (up >= 20) post("全程爬升 ${up} 米")
+                        main.post { routeListener?.invoke(built) }
+                    }
+                } catch (_: Exception) {
+                }
                 try {
                     feats.setDrive(Amap.driveSteps(key, built))
                     driveError = ""
@@ -580,6 +617,7 @@ class NavService : Service() {
         if (progress != null && progress.offRouteM > 45) flags = flags or Proto.FLAG_OFFROUTE
         if (ride != null && routeJob?.isActive == true) flags = flags or Proto.FLAG_REROUTE
         val cal = Calendar.getInstance()
+        val hill = ride?.grade?.ahead(along)
         val nav = Proto.Nav(
             speedX10 = (speedKmh * 10).roundToInt().coerceIn(0, 3000),
             bearingX10 = ((if (shownBearing >= 0) shownBearing else bearing) * 10).roundToInt().coerceIn(0, 3599),
@@ -600,9 +638,14 @@ class NavService : Service() {
             nextManeuver = cue?.nextManeuver ?: 0,
             dlPct = dlPct,
             signManeuver = cue?.signManeuver ?: 0,
-            signDist = cue?.signDist?.takeIf { it >= 0 }?.roundToInt()?.coerceIn(0, Proto.NONE16) ?: Proto.NONE16
+            signDist = cue?.signDist?.takeIf { it >= 0 }?.roundToInt()?.coerceIn(0, Proto.NONE16) ?: Proto.NONE16,
+            gradePct = gradeNow(ride, along),
+            aheadKind = hill?.let { if (it.rise >= 0) 1 else 2 } ?: 0,
+            aheadDist = hill?.let { (it.start - along).roundToInt().coerceIn(0, Proto.NONE16) } ?: Proto.NONE16,
+            aheadRise = hill?.let { kotlin.math.abs(it.rise).roundToInt().coerceIn(0, 255) } ?: 0
         )
         ble.write(Proto.nav(nav), false)
+        maybeSpeak(nav, ride)
         NavState.speed = speedKmh
         NavState.hasRoute = ride != null
         NavState.maneuver = nav.maneuver
@@ -614,6 +657,309 @@ class NavService : Service() {
         NavState.lightsLeft = nav.lightsLeft
         NavState.limit = limit
         NavState.camDist = if (cam != null) nav.camDist else -1
+        NavState.gradePct = nav.gradePct
+        NavState.aheadKind = nav.aheadKind
+        NavState.aheadDist = if (hill != null) nav.aheadDist else -1
+    }
+
+    /**
+     * 路口提前说一声。合成要几百毫秒，所以档位留得比较宽。
+     * 音量关掉时只记住已经过了哪一档，避免再打开时把旧提示补播出来。
+     */
+    private fun maybeSpeak(nav: Proto.Nav, ride: RideRoute?) {
+        if (ride == null) {
+            if (speakEpoch != -1) {
+                speakEpoch = -1
+                spokeArrive = false
+                spokenTurnAt = -1
+                spokenBand = -1
+                offAnnounced = false
+                speech.halt()
+            }
+            return
+        }
+        val muted = Prefs.board(this, Board.VOICE) == 0
+        if (muted) speech.halt()
+        if (speakEpoch != routeEpoch) {
+            val resumed = speakEpoch >= 0
+            speakEpoch = routeEpoch
+            spokeArrive = false
+            spokenTurnAt = -1
+            spokenBand = -1
+            spokenCamAt = -1
+            spokenStraightAt = -1
+            straightSaidAlong = -1.0
+            spokenGradeAt = -1
+            spokenGradeBand = -1
+            spokeAscent = false
+            offAnnounced = false
+            if (!muted) sayAloud(if (resumed) "路线已更新，${tripPhrase(ride.distanceM)}" else "开始导航，${tripPhrase(ride.distanceM)}")
+            return
+        }
+        if (muted) {
+            rememberTurn(nav)
+            offerGrade(ride, false)
+            offerAscent(ride, false)
+            offerStraight(nav, false)
+            return
+        }
+        if ((nav.flags and Proto.FLAG_OFFROUTE) != 0) {
+            val now = SystemClock.elapsedRealtime()
+            if (!offAnnounced && now - spokeOffAt > 20_000) {
+                offAnnounced = true
+                spokeOffAt = now
+                sayAloud("您已偏离路线")
+            }
+            return
+        }
+        offAnnounced = false
+        if (!spokeArrive && nav.remainM in 0..30) {
+            spokeArrive = true
+            sayAloud("到达目的地")
+            return
+        }
+        val cue = turnCue(nav)
+        if (cue != null && offerTurn(cue.first, cue.second, nav.name)) return
+        if (offerGrade(ride, true)) return
+        if (offerAscent(ride, true)) return
+        if (offerStraight(nav, true)) return
+        if (nav.camDist != Proto.NONE16 && nav.camDist in 40..250) {
+            val at = (riderAlong + nav.camDist).roundToInt()
+            if (spokenCamAt < 0 || abs(at - spokenCamAt) > 60) {
+                spokenCamAt = at
+                sayAloud("前方有电子眼")
+            }
+        }
+    }
+
+    private fun sayAloud(text: String) {
+        val problem = speech.problem
+        if (problem != null) {
+            if (!speakProblemPosted) {
+                speakProblemPosted = true
+                post(problem)
+            }
+            return
+        }
+        speech.say(text)
+    }
+
+    private fun gradeNow(ride: RideRoute?, along: Double): Int {
+        val dem = ride?.grade?.pctAt(along)
+        if (dem != null) return dem
+        return if (ride == null) 127 else gpsGrade
+    }
+
+    /** 高程服务还没回来时，用手机海拔估当前坡度。间隔太短或跳变太大就丢掉。 */
+    private fun noteAltitude(loc: Location?) {
+        if (loc == null || !loc.hasAltitude()) return
+        val along = riderAlong
+        if (altAlong < 0 || along + 5 < altAlong) {
+            altAlong = along
+            altM = loc.altitude
+            return
+        }
+        val dist = along - altAlong
+        if (dist < 30) return
+        if (dist > 90) {
+            altAlong = along
+            altM = loc.altitude
+            return
+        }
+        val g = (loc.altitude - altM) / dist
+        if (abs(g) <= 0.22) gpsGrade = (g * 100).roundToInt().coerceIn(-40, 40)
+        altAlong = along
+        altM = loc.altitude
+    }
+
+    private fun offerGrade(ride: RideRoute, speak: Boolean): Boolean {
+        val hill = ride.grade?.ahead(riderAlong) ?: return false
+        val dist = (hill.start - riderAlong).roundToInt()
+        val band = when (dist) {
+            in 220..560 -> 400
+            in 40..160 -> 80
+            else -> 0
+        }
+        if (band == 0) return false
+        val at = hill.start.roundToInt()
+        if (spokenGradeAt < 0 || abs(at - spokenGradeAt) > 40) {
+            spokenGradeAt = at
+            spokenGradeBand = -1
+        }
+        if (spokenGradeBand >= 0 && band >= spokenGradeBand) return false
+        if (!speak || speech.busy) {
+            if (!speak) spokenGradeBand = band
+            return false
+        }
+        spokenGradeBand = band
+        val rise = kotlin.math.abs(hill.rise).roundToInt().coerceAtLeast(1)
+        val up = hill.rise >= 0
+        val text = when {
+            band == 400 && up -> "前方上坡，爬升${zhMeters(rise)}"
+            band == 400 -> "前方下坡，下降${zhMeters(rise)}，注意减速"
+            up -> "即将上坡"
+            else -> "即将下坡，注意减速"
+        }
+        sayAloud(text)
+        return true
+    }
+
+    private fun offerAscent(ride: RideRoute, speak: Boolean): Boolean {
+        val g = ride.grade ?: return false
+        if (spokeAscent) return false
+        spokeAscent = true
+        if (!speak || g.ascentM < 20) return false
+        if (speech.busy) {
+            spokeAscent = false
+            return false
+        }
+        sayAloud("全程爬升${zhMeters(g.ascentM)}")
+        return true
+    }
+
+    private fun offerStraight(nav: Proto.Nav, speak: Boolean): Boolean {
+        val until = when {
+            nav.signManeuver in 2..6 && nav.signDist != Proto.NONE16 -> nav.signDist
+            nav.maneuver in 2..6 -> nav.distTurnM
+            else -> nav.remainM
+        }
+        if (until < 600) return false
+        val soon = turnCue(nav)?.second
+        if (soon != null && soon <= 700) return false
+        val key = (riderAlong + until).roundToInt()
+        val fresh = spokenStraightAt < 0 || abs(key - spokenStraightAt) > 80
+        val again = !fresh && riderAlong - straightSaidAlong > 1500 && until > 800
+        if (!fresh && !again) return false
+        if (!speak || speech.busy) {
+            if (!speak) {
+                spokenStraightAt = key
+                straightSaidAlong = riderAlong
+            }
+            return false
+        }
+        spokenStraightAt = key
+        straightSaidAlong = riderAlong
+        val road = nav.name.trim().replace("\u0000", "")
+        val where = if (road.isEmpty() || road == "终点" || road == "直行" || road.contains("转") || road.contains("掉头")) {
+            "当前道路"
+        } else {
+            road.take(12)
+        }
+        sayAloud("沿${where}继续行驶${zhMeters(until)}")
+        return true
+    }
+
+    private fun zhMeters(meters: Int): String {
+        val m = meters.coerceAtLeast(0)
+        if (m >= 1000) {
+            val tenths = ((m + 50) / 100).coerceAtLeast(10)
+            val whole = tenths / 10
+            val frac = tenths % 10
+            val head = if (whole == 2) "两" else zhInt(whole)
+            return if (frac == 0) "${head}公里" else "${head}点${zhDigit(frac)}公里"
+        }
+        val rounded = when {
+            m >= 200 -> (m + 25) / 50 * 50
+            m >= 40 -> (m + 5) / 10 * 10
+            else -> m
+        }
+        return "${zhInt(rounded)}米"
+    }
+
+    private fun zhDigit(n: Int) = "零一二三四五六七八九"[n.coerceIn(0, 9)].toString()
+
+    private fun zhInt(n: Int): String {
+        if (n <= 0) return "零"
+        if (n < 10) return zhDigit(n)
+        if (n < 20) return if (n == 10) "十" else "十${zhDigit(n - 10)}"
+        if (n < 100) {
+            val o = n % 10
+            return zhDigit(n / 10) + "十" + if (o == 0) "" else zhDigit(o)
+        }
+        if (n < 1000) {
+            val rest = n % 100
+            val head = if (n / 100 == 2) "两" else zhDigit(n / 100)
+            val mid = when {
+                rest == 0 -> ""
+                rest < 10 -> "零${zhDigit(rest)}"
+                else -> zhInt(rest)
+            }
+            return head + "百" + mid
+        }
+        val rest = n % 1000
+        val head = if (n / 1000 == 2) "两" else zhDigit(n / 1000)
+        val mid = when {
+            rest == 0 -> ""
+            rest < 100 -> "零${zhInt(rest)}"
+            else -> zhInt(rest)
+        }
+        return head + "千" + mid
+    }
+
+    private fun rememberTurn(nav: Proto.Nav) {
+        val cue = turnCue(nav) ?: return
+        val at = (riderAlong + cue.second).roundToInt()
+        if (spokenTurnAt < 0 || abs(at - spokenTurnAt) > 35) {
+            spokenTurnAt = at
+            spokenBand = -1
+        }
+        val band = turnBand(cue.second)
+        if (band != 0 && (spokenBand < 0 || band < spokenBand)) spokenBand = band
+    }
+
+    private fun offerTurn(maneuver: Int, dist: Int, road: String): Boolean {
+        val at = (riderAlong + dist).roundToInt()
+        if (spokenTurnAt < 0 || abs(at - spokenTurnAt) > 35) {
+            spokenTurnAt = at
+            spokenBand = -1
+        }
+        val band = turnBand(dist)
+        if (band == 0 || (spokenBand >= 0 && band >= spokenBand)) return false
+        spokenBand = band
+        val act = when (maneuver) {
+            2 -> "左转"
+            3 -> "右转"
+            4 -> "稍向左转"
+            5 -> "稍向右转"
+            6 -> "掉头"
+            else -> "转弯"
+        }
+        val text = when (band) {
+            500 -> "五百米后$act"
+            200 -> "两百米后$act${roadTail(road)}"
+            else -> "即将$act"
+        }
+        sayAloud(text)
+        return true
+    }
+
+    private fun roadTail(road: String): String {
+        val n = road.trim().replace("\u0000", "").take(12)
+        if (n.isEmpty() || n == "终点") return ""
+        return "，进入$n"
+    }
+
+    /** 牌子上的转弯优先；没有牌子时用当前机动。 */
+    private fun turnCue(nav: Proto.Nav): Pair<Int, Int>? {
+        if (nav.signManeuver in 2..6 && nav.signDist != Proto.NONE16) return nav.signManeuver to nav.signDist
+        if (nav.maneuver in 2..6) return nav.maneuver to nav.distTurnM
+        return null
+    }
+
+    private fun turnBand(dist: Int) = when (dist) {
+        in 450..700 -> 500
+        in 150..280 -> 200
+        in 35..110 -> 80
+        else -> 0
+    }
+
+    private fun tripPhrase(meters: Double): String {
+        val m = meters.roundToInt().coerceAtLeast(0)
+        if (m < 1000) return "全程${m}米"
+        val tenths = (m + 50) / 100
+        val whole = tenths / 10
+        val frac = tenths % 10
+        return if (frac == 0 || whole >= 10) "全程${whole}公里" else "全程${whole}点${frac}公里"
     }
 
     /**
@@ -740,6 +1086,7 @@ class NavService : Service() {
 
     private fun maybeMap(now: Long, here: LatLng) {
         if (!ble.ready.get() || mapJob?.isActive == true) return
+        if (::speech.isInitialized && speech.busy) return
         if (now < mapRetryAt) return
         val center = frameCenter(here)
         val opts = MapVec.Options(Prefs.poiMask(this), Prefs.buildings(this))

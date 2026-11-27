@@ -806,6 +806,9 @@ object OsmStore {
     /** 分类变了就换前缀，旧缓存自然作废 */
     private const val TILE_FILE = "t2_"
     const val CLS_GRASS = 17
+    /** 路线上的上坡、下坡，画在普通路线颜色上面。编号要小于 CLS_LABEL。 */
+    const val CLS_CLIMB = 18
+    const val CLS_DESCEND = 19
     /** 只带路名的线，不画，只用来放路名。 */
     const val CLS_NAMELINE = 30
     const val CLS_LABEL = 20

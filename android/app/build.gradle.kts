@@ -11,8 +11,8 @@ android {
         applicationId = "com.bikehud.nav"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "2.9"
+        versionCode = 15
+        versionName = "2.12"
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
         }
@@ -32,4 +32,5 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
     implementation("com.amap.api:3dmap:10.0.600")
+    implementation("io.github.jaredmdobson:concentus:1.0.2")
 }

@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 #include "miniz.h"
 #include "settings.h"
+#include "speak.h"
 
 static const char *TAG = "nav";
 
@@ -54,6 +55,10 @@ static struct {
     uint8_t dl_pct;
     uint8_t wx[20];
     int64_t wx_us;
+    int8_t grade_pct;
+    uint8_t ahead_kind;
+    uint16_t ahead_dist;
+    uint8_t ahead_rise;
 
     /* 正在接收的压缩帧 */
     bool have_meta;
@@ -358,6 +363,7 @@ void nav_on_link(bool connected)
         s.filled = 0;
         s.corrupt = false;
         s.have_meta = false;
+        speak_stop();
     }
     xSemaphoreGive(s.mu);
 }
@@ -401,6 +407,16 @@ static void on_nav(const uint8_t *data, uint16_t len)
         if (len >= 72) {
             s.sign_mnv = data[69];
             s.sign_dist_m = rd_u16(data + 70);
+        }
+        s.grade_pct = 127;
+        s.ahead_kind = 0;
+        s.ahead_dist = NAV_NONE16;
+        s.ahead_rise = 0;
+        if (len >= 77) {
+            s.grade_pct = (int8_t)data[72];
+            s.ahead_kind = data[73];
+            s.ahead_dist = rd_u16(data + 74);
+            s.ahead_rise = data[76];
         }
     }
 }
@@ -503,6 +519,10 @@ void nav_on_packet(const uint8_t *data, uint16_t len)
     }
     if (data[0] == 0x08) {
         nav_send_settings();
+        return;
+    }
+    if (data[0] == 0x0A) {
+        speak_on_packet(data, len);
         return;
     }
     xSemaphoreTake(s.mu, portMAX_DELAY);
@@ -615,6 +635,10 @@ void nav_copy_view(nav_view_t *out)
         out->wx_wind = s.wx[7];
         memcpy(out->wx_hours, s.wx + 8, 12);
     }
+    out->grade_pct = s.grade_pct;
+    out->ahead_kind = s.ahead_kind;
+    out->ahead_dist = s.ahead_dist;
+    out->ahead_rise = s.ahead_rise;
     xSemaphoreGive(s.mu);
 }
 

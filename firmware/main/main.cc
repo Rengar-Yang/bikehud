@@ -17,12 +17,14 @@
 #include "esp_lvgl_port.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "nav_model.h"
 #include "nvs_flash.h"
 #include "render.h"
 #include "settings.h"
+#include "speak.h"
 
 extern "C" {
 extern const lv_font_t font_puhui_20_4;
@@ -699,7 +701,7 @@ typedef struct {
 enum { MENU_TRIP = 100, MENU_RESET = 101, MENU_BACK = 102 };
 
 static const menu_item_t kMenu[] = {
-    {"视角", SET_VIEW},        {"亮度", SET_BRIGHT},      {"配色", SET_THEME},        {"地图朝向", SET_ORIENT}, {"自动缩放", SET_AUTOZOOM},
+    {"视角", SET_VIEW},        {"亮度", SET_BRIGHT},      {"音量", SET_VOICE},        {"配色", SET_THEME},        {"地图朝向", SET_ORIENT}, {"自动缩放", SET_AUTOZOOM},
     {"路程进度环", SET_RING},  {"清爽模式", SET_CLEAN},    {"走过的路线", SET_WALKED}, {"预判", SET_LEAD},
     {"显示地名", SET_NAMES},   {"里程清零", MENU_TRIP},    {"恢复默认", MENU_RESET}, {"返回", MENU_BACK},
 };
@@ -711,6 +713,13 @@ static void menu_value_text(int key, char *out, size_t n)
     switch (key) {
     case SET_BRIGHT:
         snprintf(out, n, "%d%%", v);
+        break;
+    case SET_VOICE:
+        if (v == 0) {
+            snprintf(out, n, "关");
+        } else {
+            snprintf(out, n, "%d", v);
+        }
         break;
     case SET_THEME:
         snprintf(out, n, "%s", v == 0 ? "自动" : (v == 1 ? "白天" : "夜间"));
@@ -751,6 +760,12 @@ static void menu_activate(void)
         b = b >= 100 ? 20 : ((b / 20) + 1) * 20;
         settings_set(SET_BRIGHT, (uint8_t)b);
         apply_brightness();
+        break;
+    }
+    case SET_VOICE: {
+        int v = settings_get(SET_VOICE);
+        v = v >= 100 ? 0 : ((v / 10) + 1) * 10;
+        settings_set(SET_VOICE, (uint8_t)v);
         break;
     }
     case SET_THEME:
@@ -1338,6 +1353,24 @@ static void swap_image(void)
     back ^= 1;
 }
 
+static const char *route_line2(const nav_view_t *nav, char *buf, size_t n)
+{
+    char note[28];
+    note[0] = 0;
+    if (nav->fresh && nav->grade_pct != 127 && (nav->grade_pct >= 3 || nav->grade_pct <= -3)) {
+        int g = nav->grade_pct < 0 ? -nav->grade_pct : nav->grade_pct;
+        snprintf(note, sizeof(note), "%s坡%d%%", nav->grade_pct > 0 ? "上" : "下", g);
+    } else if (nav->fresh && (nav->ahead_kind == 1 || nav->ahead_kind == 2) && nav->ahead_dist <= 800) {
+        snprintf(note, sizeof(note), "前方%s坡%um", nav->ahead_kind == 1 ? "上" : "下", (unsigned)nav->ahead_dist);
+    }
+    const char *name = nav->name[0] ? nav->name : "沿路线行驶";
+    if (!note[0]) {
+        return name;
+    }
+    snprintf(buf, n, "%s · %s", note, name);
+    return buf;
+}
+
 static void update_map_labels(const nav_view_t *nav, const hud_flags_t *hf, const palette_t *pal,
                               const map_label_t *labels, int nlabels, float speed)
 {
@@ -1483,7 +1516,7 @@ static void update_map_labels(const nav_view_t *nav, const hud_flags_t *hf, cons
             }
             set_text(lbl_line1, buf);
         }
-        set_text(lbl_line2, nav->name[0] ? nav->name : "沿路线行驶");
+        set_text(lbl_line2, route_line2(nav, buf, sizeof(buf)));
     } else {
         fmt_m(b, sizeof(b), (uint32_t)trip_m);
         snprintf(buf, sizeof(buf), "%s%s自由骑行", clock, clock[0] ? " · " : "");
@@ -1756,7 +1789,17 @@ extern "C" void app_main(void)
     }
 
     ble_nav_start();
-    xTaskCreatePinnedToCore(input_task, "input", 4096, NULL, 5, NULL, 0);
-    xTaskCreatePinnedToCore(ui_task, "ui", 16384, NULL, 3, NULL, 1);
-    ESP_LOGI(TAG, "bike hud ready");
+    if (xTaskCreatePinnedToCore(input_task, "input", 4096, NULL, 5, NULL, 0) != pdPASS) {
+        ESP_LOGE(TAG, "input task failed");
+    }
+    TaskHandle_t ui = NULL;
+    if (xTaskCreatePinnedToCore(ui_task, "ui", 16384, NULL, 3, &ui, 1) != pdPASS) {
+        ESP_LOGW(TAG, "ui stack to psram, internal free %u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        xTaskCreatePinnedToCoreWithCaps(ui_task, "ui", 16384, NULL, 3, &ui, 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    speak_init();
+    ESP_LOGI(TAG, "bike hud ready, internal %u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 }

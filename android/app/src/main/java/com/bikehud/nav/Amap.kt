@@ -26,6 +26,48 @@ data class RideRoute(
     val cum: List<Double>,
     val steps: List<RideStep>
 ) {
+    /** 路线出来之后补上，取不到高程时保持 null。 */
+    @Volatile var grade: GradeProfile? = null
+
+    class Ribbon(val points: List<LatLng>, val kind: Int)
+
+    /** 从 along 往终点，按平路、上坡、下坡拆开，相邻段共用端点。 */
+    fun ribbons(fromAlong: Double): List<Ribbon> {
+        if (points.size < 2 || cum.size < 2) return emptyList()
+        val from = fromAlong.coerceIn(0.0, cum.last())
+        val pts = ArrayList<LatLng>()
+        val alongs = ArrayList<Double>()
+        pts.add(pose(from).first)
+        alongs.add(from)
+        var i = 0
+        while (i < cum.lastIndex && cum[i + 1] < from) i++
+        for (k in i + 1 until points.size) {
+            val p = points[k]
+            if (pts.last().lng != p.lng || pts.last().lat != p.lat) {
+                pts.add(p)
+                alongs.add(cum[k])
+            }
+        }
+        if (pts.size < 2) return emptyList()
+        val g = grade
+        val out = ArrayList<Ribbon>()
+        val acc = ArrayList<LatLng>()
+        acc.add(pts[0])
+        var kind = g?.kindAt(from) ?: Grade.FLAT
+        for (k in 1 until pts.size) {
+            val kd = g?.kindAt(alongs[k]) ?: Grade.FLAT
+            acc.add(pts[k])
+            if (kd != kind) {
+                if (acc.size >= 2) out.add(Ribbon(acc.toList(), kind))
+                acc.clear()
+                acc.add(pts[k])
+                kind = kd
+            }
+        }
+        if (acc.size >= 2) out.add(Ribbon(acc.toList(), kind))
+        return out
+    }
+
     fun progress(lng: Double, lat: Double, hintAlong: Double = -1.0): Progress {
         if (points.size < 2) {
             return Progress(0.0, distanceM, distanceM, 7, "", distanceM)

@@ -61,6 +61,8 @@ class MainActivity : AppCompatActivity() {
     private var meMarker: Marker? = null
     private var destMarker: Marker? = null
     private var line: Polyline? = null
+    private val routeLines = ArrayList<Polyline>()
+    private var routeSig = ""
     private var myLoc: Location? = null
     private var myGcj: LatLng? = null
     private var destLng = Double.NaN
@@ -309,7 +311,11 @@ class MainActivity : AppCompatActivity() {
         previewJob?.cancel()
         previewJob = scope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { Amap.bicycle(key, me, LatLng(lng, lat)) }
+                runCatching {
+                    val route = Amap.bicycle(key, me, LatLng(lng, lat))
+                    route.grade = Grade.load(route)
+                    route
+                }
             }
             if (lng != destLng || lat != destLat) return@launch
             result.onSuccess { route ->
@@ -317,10 +323,14 @@ class MainActivity : AppCompatActivity() {
                 refreshRouteLine(true)
                 val km = route.distanceM / 1000.0
                 val min = (route.durationSec / 60.0).roundToInt().coerceAtLeast(1)
-                meta.text = "%.1f 公里 · 骑行约 %d 分钟".format(km, min)
+                val climb = route.grade?.ascentM ?: 0
+                meta.text = if (climb >= 20) {
+                    "%.1f 公里 · 爬升 %d 米 · 约 %d 分钟".format(km, climb, min)
+                } else {
+                    "%.1f 公里 · 骑行约 %d 分钟".format(km, min)
+                }
             }.onFailure {
-                line?.remove()
-                line = null
+                clearRouteLine()
                 meta.text = it.message ?: "规划失败"
             }
         }
@@ -329,22 +339,46 @@ class MainActivity : AppCompatActivity() {
     private fun refreshRouteLine(fitCamera: Boolean) {
         val route = activeRoute ?: return
         val me = myGcj
-        val points = if (me == null) route.points else route.ahead(me.lng, me.lat)
-        drawRoute(points)
-        if (fitCamera) fit(points)
+        val along = if (me == null) 0.0 else route.progress(me.lng, me.lat).along
+        drawRoute(route, along)
+        if (fitCamera) fit(route.ribbons(along).flatMap { it.points }.ifEmpty { route.points })
     }
 
-    private fun drawRoute(points: List<LatLng>) {
+    private fun clearRouteLine() {
+        line?.remove()
+        line = null
+        routeLines.forEach { it.remove() }
+        routeLines.clear()
+        routeSig = ""
+    }
+
+    /** 平路用原来的路线色，上坡橙色，下坡绿色。 */
+    private fun drawRoute(route: RideRoute, along: Double) {
         val map = aMap ?: return
-        if (points.size < 2) return
-        val opts = points.map { GLatLng(it.lat, it.lng) }
-        val existing = line
-        if (existing == null) {
-            line = map.addPolyline(
-                PolylineOptions().addAll(opts).width(14f).color(ContextCompat.getColor(this, R.color.route))
-            )
-        } else {
-            existing.points = opts
+        val ribbons = route.ribbons(along)
+        if (ribbons.isEmpty()) return
+        val sig = ribbons.joinToString(",") { it.kind.toString() }
+        val flat = ContextCompat.getColor(this, R.color.route)
+        val up = Color.parseColor("#E36A12")
+        val down = Color.parseColor("#1C9A62")
+        if (sig != routeSig || routeLines.size != ribbons.size) {
+            clearRouteLine()
+            routeSig = sig
+            for (rb in ribbons) {
+                val opts = rb.points.map { GLatLng(it.lat, it.lng) }
+                if (opts.size < 2) continue
+                val color = when (rb.kind) {
+                    Grade.UP -> up
+                    Grade.DOWN -> down
+                    else -> flat
+                }
+                routeLines.add(map.addPolyline(PolylineOptions().addAll(opts).width(16f).color(color).zIndex(2f)))
+            }
+            return
+        }
+        for (i in ribbons.indices) {
+            if (i >= routeLines.size) break
+            routeLines[i].points = ribbons[i].points.map { GLatLng(it.lat, it.lng) }
         }
     }
 
@@ -558,7 +592,14 @@ class MainActivity : AppCompatActivity() {
         if (s.hasRoute) {
             findViewById<TextView>(R.id.turnArrow).text = arrowOf(s.maneuver)
             findViewById<TextView>(R.id.turnDist).text = distText(s.distTurn)
-            findViewById<TextView>(R.id.turnRoad).text = s.road
+            val slope = when {
+                s.gradePct in -40..-3 -> "下坡 ${-s.gradePct}%"
+                s.gradePct in 3..40 -> "上坡 ${s.gradePct}%"
+                s.aheadKind == 1 && s.aheadDist in 0..800 -> "前方上坡 ${distText(s.aheadDist)}"
+                s.aheadKind == 2 && s.aheadDist in 0..800 -> "前方下坡 ${distText(s.aheadDist)}"
+                else -> ""
+            }
+            findViewById<TextView>(R.id.turnRoad).text = listOf(slope, s.road).filter { it.isNotBlank() }.joinToString(" · ")
             findViewById<TextView>(R.id.remainText).text = distText(s.remain)
             findViewById<TextView>(R.id.etaText).text = if (s.etaMin > 0) "约 ${s.etaMin} 分钟" else "剩余"
             findViewById<TextView>(R.id.lightText).text = if (s.lightDist >= 0) distText(s.lightDist) else "--"
@@ -716,7 +757,7 @@ class MainActivity : AppCompatActivity() {
                 marker.position = pos
             }
             if (follow) map.moveCamera(CameraUpdateFactory.newLatLng(pos))
-            activeRoute?.let { drawRoute(it.ahead(point.lng, point.lat)) }
+            activeRoute?.let { drawRoute(it, it.progress(point.lng, point.lat).along) }
         }
     }
 

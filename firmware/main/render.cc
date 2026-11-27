@@ -38,6 +38,8 @@ static const palette_t kDay = {
     .route_case = RGB(255, 255, 255),
     .walked = RGB(168, 168, 176),
     .walked_case = RGB(255, 255, 255),
+    .climb = RGB(227, 106, 18),
+    .descend = RGB(28, 154, 98),
     .panel = RGB(16, 18, 26),
     .panel_hi = RGB(255, 132, 30),
     .text = RGB(248, 248, 250),
@@ -74,6 +76,8 @@ static const palette_t kNight = {
     .route_case = RGB(70, 16, 50),
     .walked = RGB(96, 100, 110),
     .walked_case = RGB(30, 32, 38),
+    .climb = RGB(255, 150, 60),
+    .descend = RGB(70, 210, 130),
     .panel = RGB(6, 7, 9),
     .panel_hi = RGB(255, 132, 30),
     .text = RGB(242, 243, 245),
@@ -1747,7 +1751,12 @@ static void draw_chevron(float e, float n, float ue, float un, uint16_t c)
     poly_flat(px, py, 6, c);
 }
 
-/* 路线：找离观察点最近的线段，之前的算已走 */
+static bool route_cls(int cls)
+{
+    return cls == CLS_ROUTE || cls == CLS_CLIMB || cls == CLS_DESCEND;
+}
+
+/* 路线：找离观察点最近的线段，之前的算已走。上坡下坡和路线是同一条折线，只是颜色不同。 */
 static void draw_route(const vec_geom_t *g, const map_view_t *v, int w)
 {
     turn_ok = false;
@@ -1757,7 +1766,7 @@ static void draw_route(const vec_geom_t *g, const map_view_t *v, int w)
     float best_d = 1e12f;
     for (int r = 0; r < g->nroad; r++) {
         const vec_road_t *road = &g->roads[r];
-        if (road->cls != CLS_ROUTE) {
+        if (!route_cls(road->cls)) {
             continue;
         }
         for (int k = 1; k < road->n; k++) {
@@ -1802,14 +1811,20 @@ static void draw_route(const vec_geom_t *g, const map_view_t *v, int w)
         if (walked_pass && v->erase_walked) {
             continue;
         }
-        uint16_t c = walked_pass ? (casing ? pal->walked_case : pal->walked) : (casing ? pal->route_case : pal->route);
         int lw = casing ? w + 2 : w;
         float lhw = casing ? hw + world_halfw(0.6f, 2) : hw;
         for (int r = 0; r < g->nroad; r++) {
             const vec_road_t *road = &g->roads[r];
-            if (road->cls != CLS_ROUTE || !vis[r]) {
+            if (!route_cls(road->cls) || !vis[r]) {
                 continue;
             }
+            uint16_t fill = pal->route;
+            if (road->cls == CLS_CLIMB) {
+                fill = pal->climb;
+            } else if (road->cls == CLS_DESCEND) {
+                fill = pal->descend;
+            }
+            uint16_t c = walked_pass ? (casing ? pal->walked_case : pal->walked) : (casing ? pal->route_case : fill);
             int b = road->begin;
             for (int k = 1; k < road->n; k++) {
                 bool before = r < best_r || (r == best_r && k < best_k);
@@ -1853,7 +1868,7 @@ static void draw_route(const vec_geom_t *g, const map_view_t *v, int w)
     int k = best_k;
     while (r < g->nroad && walked < 6000.0f) {
         const vec_road_t *road = &g->roads[r];
-        if (road->cls != CLS_ROUTE) {
+        if (!route_cls(road->cls)) {
             r++;
             k = 0;
             continue;

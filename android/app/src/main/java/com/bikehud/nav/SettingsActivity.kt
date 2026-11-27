@@ -13,6 +13,7 @@ import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -59,6 +60,13 @@ class SettingsActivity : AppCompatActivity() {
         })
         top.addView(text("设置", 22f, TEXT, bold = true))
         root.addView(top)
+
+        section("语音播报")
+        val voice = card()
+        sliderRow(voice, "码表音量", Board.VOICE, last = true)
+        voice.addView(text("0 关闭，1 到 100 连续调节。码表设置里的音量按 10 一档。需要固件 2.3。", 12f, MUTED).apply {
+            setPadding(0, dp(2), 0, dp(4))
+        })
 
         section("码表显示")
         syncLine = text("", 12f, MUTED)
@@ -205,7 +213,61 @@ class SettingsActivity : AppCompatActivity() {
         if (NavService.running) startService(Intent(this, NavService::class.java).setAction(NavService.ACTION_REFRESH))
     }
 
-    private fun segRow(parent: LinearLayout, title: String, key: Int, options: List<Pair<String, Int>>) {
+    private fun sliderRow(parent: LinearLayout, title: String, key: Int, last: Boolean = false) {
+        val value = text("0", 15f, TEXT, bold = true)
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        head.addView(text(title, 15f, TEXT), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(value)
+        val seek = SeekBar(this).apply {
+            max = 100
+            progress = Prefs.board(this@SettingsActivity, key).coerceIn(0, 100)
+        }
+        var tracking = false
+        var lastSend = 0L
+        fun paint() {
+            if (tracking) return
+            val cur = Prefs.board(this, key).coerceIn(0, 100)
+            seek.progress = cur
+            value.text = cur.toString()
+        }
+        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                value.text = progress.toString()
+                if (!fromUser) return
+                val now = android.os.SystemClock.uptimeMillis()
+                if (now - lastSend >= 120) {
+                    lastSend = now
+                    setBoard(key, progress)
+                }
+            }
+
+            override fun onStartTrackingTouch(bar: SeekBar) {
+                tracking = true
+            }
+
+            override fun onStopTrackingTouch(bar: SeekBar) {
+                tracking = false
+                lastSend = android.os.SystemClock.uptimeMillis()
+                setBoard(key, bar.progress)
+            }
+        })
+        refreshers.add(::paint)
+        paint()
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        row.addView(head)
+        row.addView(seek, lp(top = 4))
+        parent.addView(row)
+        if (!last) parent.addView(divider())
+    }
+
+    private fun segRow(parent: LinearLayout, title: String, key: Int, options: List<Pair<String, Int>>, last: Boolean = false) {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(10), 0, dp(10))
@@ -241,7 +303,7 @@ class SettingsActivity : AppCompatActivity() {
         paint()
         row.addView(seg, lp(top = 8))
         parent.addView(row)
-        parent.addView(divider())
+        if (!last) parent.addView(divider())
     }
 
     private fun switchRow(parent: LinearLayout, title: String, sub: String, key: Int, last: Boolean = false) {

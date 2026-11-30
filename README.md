@@ -13,8 +13,25 @@
 | 地图协议 | v3 |
 | 蓝牙名称 | `BikeHud` |
 | 许可 | [MIT](LICENSE) |
+| 视频 | [成本不到100元的自制带导航自行车码表](https://www.bilibili.com/video/BV1Wj1KzRES4/) |
 
 可直接安装的调试包是仓库根目录的 `BikeHud.apk`。
+
+## 界面
+
+[介绍视频](https://www.bilibili.com/video/BV1Wj1KzRES4/)里可以看到实际骑行时的画面。路线上的上坡和下坡会标出来，导航条同时给出坡度。
+
+![上坡提示](images/grade.jpg)
+
+缩放到最大进入第三人称视角。导航语音由手机合成，经蓝牙在码表喇叭播放。
+
+![缩放到最大进入第三人称视角](images/chase.jpg)
+
+![码表带语音导航](images/voice.jpg)
+
+短按 BOOT 可在地图和仪表页之间切换。
+
+![可切换至仪表模式](images/dashboard.jpg)
 
 ## 功能
 

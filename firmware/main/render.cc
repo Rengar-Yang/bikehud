@@ -1637,8 +1637,6 @@ static float turn_n;
 static bool sign_ok;
 static float sign_e;
 static float sign_n;
-static float sign_ae; /* 转弯前的方向，用来确认已经离开当前车道 */
-static float sign_an;
 static bool sign_dir_ok;
 static float sign_fe; /* 转进去之后那条车道的方向 */
 static float sign_fn;
@@ -1861,6 +1859,17 @@ static void draw_route(const vec_geom_t *g, const map_view_t *v, int w)
     bool want_sign = v->sign_m >= 0.0f && v->sign_m <= 180.0f && v->sign_mnv >= 2 && v->sign_mnv <= 6;
     float last_ue = 0.0f;
     float last_un = 1.0f;
+    bool have_leg = false;
+    /* 手机给的是完整路线上的弯心距离，设备上的路线被简化后更短，锚点经常落在弯心后面。
+     * 只在锚点之后找转向的话，来向已经是转完的方向，牌子就画不出来。 */
+    const float sign_back = 56.0f;
+    const float sign_fwd = 14.0f;
+    float best_off = 1.0e9f;
+    bool cand = false;
+    float cand_e = 0.0f;
+    float cand_n = 0.0f;
+    float cand_fe = 1.0f;
+    float cand_fn = 0.0f;
     const float gap = 7.0f;
     float next_chev = gap - fmodf(v->anim * 6.0f, gap);
     float walked = 0.0f;
@@ -1892,47 +1901,53 @@ static void draw_route(const vec_geom_t *g, const map_view_t *v, int w)
                     turn_n = pn + un * s;
                     turn_ok = true;
                 }
-                last_ue = ue;
-                last_un = un;
-                if (want_sign && !sign_ok && v->sign_m <= walked + len) {
-                    float s = v->sign_m - walked;
-                    sign_e = pe + ue * s;
-                    sign_n = pn + un * s;
-                    sign_ae = ue;
-                    sign_an = un;
-                    sign_ok = true;
-                }
-                /* 含着弯心的那一段还是当前车道。等走到下一段，而且方向已经转开，才算转进去的车道。 */
-                if (want_sign && sign_ok && !sign_dir_ok && walked >= v->sign_m - 0.4f) {
-                    float dot = ue * sign_ae + un * sign_an;
-                    if (dot < 0.92f) {
-                        float s = len < 8.0f ? len * 0.45f : 8.0f;
-                        sign_e = pe + ue * s;
-                        sign_n = pn + un * s;
-                        sign_fe = ue;
-                        sign_fn = un;
-                        sign_dir_ok = true;
+                /* 这一段的起点是上一段转过来的折点。在弯心前后挑离锚点最近的那次转向。 */
+                if (want_sign && have_leg) {
+                    float off = walked - v->sign_m;
+                    if (off >= -sign_back && off <= sign_fwd) {
+                        float dot = ue * last_ue + un * last_un;
+                        float ad = fabsf(off);
+                        if (dot < 0.92f && ad < best_off) {
+                            best_off = ad;
+                            float s = len < 8.0f ? len * 0.45f : 8.0f;
+                            cand_e = pe + ue * s;
+                            cand_n = pn + un * s;
+                            cand_fe = ue;
+                            cand_fn = un;
+                            cand = true;
+                        }
                     }
                 }
+                last_ue = ue;
+                last_un = un;
+                have_leg = true;
             }
             walked += len;
             pe = (float)q->e;
             pn = (float)q->n;
-            bool sign_ready = !want_sign || (sign_ok && sign_dir_ok);
-            if ((turn_ok || v->turn_m < 0.0f) && sign_ready && (!chev || next_chev >= CHEV_RANGE_M)) {
+            bool sign_done = !want_sign || walked > v->sign_m + sign_fwd;
+            if (cand && sign_done && !sign_dir_ok) {
+                sign_e = cand_e;
+                sign_n = cand_n;
+                sign_fe = cand_fe;
+                sign_fn = cand_fn;
+                sign_ok = true;
+                sign_dir_ok = true;
+            }
+            if ((turn_ok || v->turn_m < 0.0f) && sign_done && (!chev || next_chev >= CHEV_RANGE_M)) {
                 return;
             }
         }
         r++;
         k = 0;
     }
-    if (sign_ok && !sign_dir_ok) {
-        float dot = last_ue * sign_ae + last_un * sign_an;
-        if (dot < 0.92f) {
-            sign_fe = last_ue;
-            sign_fn = last_un;
-            sign_dir_ok = true;
-        }
+    if (cand && !sign_dir_ok) {
+        sign_e = cand_e;
+        sign_n = cand_n;
+        sign_fe = cand_fe;
+        sign_fn = cand_fn;
+        sign_ok = true;
+        sign_dir_ok = true;
     }
 }
 

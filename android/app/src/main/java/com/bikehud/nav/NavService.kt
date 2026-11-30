@@ -106,7 +106,7 @@ class NavService : Service() {
     private var snapEpoch = -1
     private var matchAlong = -1.0
     private var matchEpoch = -1
-    /** 这次转弯的弯心里程。过弯 45 米之前，不允许提示变成下一条直行。 */
+    /** 这次转弯的弯心里程。还没到弯心时，不允许提示变成下一条直行。 */
     private var turnLockAlong = -1.0
     private var turnLockManeuver = 0
     private var turnLockEpoch = -1
@@ -568,8 +568,9 @@ class NavService : Service() {
     }
 
     /**
-     * 一旦进入转弯前 80 米，就把这次转弯锁住，直到过了弯心 45 米。
-     * 否则路口判断或定位向前跳一下，弯还没转完就会变成下一条直行。
+     * 一旦进入转弯前 80 米，就把这次转弯锁到弯心。
+     * 弯心一过就放开，下一条马上发出去；再往后再留，距离会被压成 0。
+     * 还没到弯心时，路口判断或定位向前跳一下，不能提前变成下一条直行。
      */
     private fun keepTurn(raw: Progress, guided: Progress): Progress {
         if (turnLockEpoch != routeEpoch) {
@@ -581,15 +582,16 @@ class NavService : Service() {
             turnLockAlong = raw.along + raw.signDist
             turnLockManeuver = raw.maneuver
         }
-        if (turnLockAlong >= 0.0 && raw.along < turnLockAlong + 45.0 && guided.maneuver !in 2..6) {
+        if (turnLockAlong >= 0.0 && raw.along >= turnLockAlong) {
+            turnLockAlong = -1.0
+            turnLockManeuver = 0
+            return guided
+        }
+        if (turnLockAlong >= 0.0 && guided.maneuver !in 2..6) {
             return guided.copy(
                 maneuver = turnLockManeuver,
                 distTurn = (turnLockAlong - raw.along).coerceAtLeast(0.0)
             )
-        }
-        if (turnLockAlong >= 0.0 && raw.along >= turnLockAlong + 45.0) {
-            turnLockAlong = -1.0
-            turnLockManeuver = 0
         }
         return guided
     }

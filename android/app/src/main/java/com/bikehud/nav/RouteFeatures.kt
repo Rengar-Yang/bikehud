@@ -98,8 +98,8 @@ class RouteFeatures(val route: RideRoute) {
         val js = junctions
         val holdingTurn = base.maneuver in 2..6
         val turnAhead = base.signManeuver in 2..6 && base.signDist >= 0
-        /* 弯心前后这一段都保持转弯。70 米以内的路口就是这次要转的路口，不能改成直行。 */
-        if (holdingTurn && (!turnAhead || base.signDist <= 70.0)) return base
+        /* 弯心前 70 米内的路口就是这次要转的路口，不能改成直行。过了弯心就放开，让下一条顶上。 */
+        if (holdingTurn && turnAhead && base.signDist <= 70.0) return base
         val horizon = if (turnAhead) along + base.signDist else along + base.remain
         var at = Double.POSITIVE_INFINITY
         if (base.maneuver !in 2..6) {

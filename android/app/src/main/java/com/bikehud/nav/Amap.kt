@@ -106,7 +106,7 @@ data class RideRoute(
         } else {
             scan(0, points.size - 1)
         }
-        /* 转弯留到真正折角之后约 45 米。高德分段的终点经常在弯心前面，不能拿它当换提示的点。 */
+        /* 转到弯心就换下一条。高德分段终点经常在弯心前面，换提示的点用弯心，不再往后多留。 */
         val nextIdx = steps.indexOfFirst { holdPast(it) > along }
         val next = steps.getOrNull(nextIdx)
         var turn: RideStep? = null
@@ -147,7 +147,7 @@ data class RideRoute(
             else -> ""
         }
         val signManeuver = turn?.maneuver ?: 0
-        /* 过了弯心就变成负数，牌子不再画；提示文字仍由上面的滞留保住。 */
+        /* 过了弯心就变成负数，转向牌不再画，当前提示也已经换成下一条。 */
         val signDist = if (turn != null) turnAt - along else -1.0
         return Progress(along, (distanceM - along).coerceAtLeast(0.0), distTurn, maneuver, name, best, nextManeuver, signManeuver, signDist)
     }
@@ -200,9 +200,9 @@ data class RideRoute(
         return (0 until 60).map { slice[(it * step).toInt()] }
     }
 
-    /** 转弯提示留到弯心后再走一段；直行过了路口就换。 */
+    /** 转弯到弯心就换，避免过弯后距离被压成 0 还留着旧提示；直行过了路口再留一小段。 */
     private fun holdPast(step: RideStep): Double {
-        return if (step.maneuver in 2..6) cornerAlong(step) + 45.0 else step.endAlong + 18.0
+        return if (step.maneuver in 2..6) cornerAlong(step) else step.endAlong + 18.0
     }
 
     /**

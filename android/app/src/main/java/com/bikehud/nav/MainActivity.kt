@@ -68,6 +68,14 @@ class MainActivity : AppCompatActivity() {
     private var destLng = Double.NaN
     private var destLat = Double.NaN
     private var destName = ""
+    private data class Stop(val lng: Double, val lat: Double, val name: String)
+    private val stops = ArrayList<Stop>()
+    private val viaMarkers = ArrayList<Marker>()
+    private val viaIcons = HashMap<Int, Bitmap>()
+    private var addingVia = false
+    private var navKickAt = 0L
+    private lateinit var addVia: TextView
+    private lateinit var stopsRow: LinearLayout
     private var follow = true
     private var centered = false
     private var riding = false
@@ -101,7 +109,11 @@ class MainActivity : AppCompatActivity() {
         speedView = findViewById(R.id.speed)
         locate = findViewById(R.id.locate)
         card = findViewById(R.id.card)
+        addVia = findViewById(R.id.addVia)
+        stopsRow = findViewById(R.id.stopsRow)
         status.text = NavService.statusText
+        addVia.setOnClickListener { toggleVia() }
+        restoreStops()
         findViewById<View>(R.id.settings).setOnClickListener { showKeys() }
         findViewById<View>(R.id.settings).setOnLongClickListener {
             askDevMode()
@@ -192,6 +204,7 @@ class MainActivity : AppCompatActivity() {
         }
         card.post { placeLocate() }
         if (key.isEmpty()) meta.text = "点右上角填写地图 Key 后才能看到地图"
+        redrawStopMarkers()
         if (ensurePerms()) startLocation()
     }
 
@@ -241,16 +254,158 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun destChain() = stops.joinToString(";") { "${it.lng},${it.lat}" }
+
+    private fun nameChain() = stops.joinToString("|") { java.net.URLEncoder.encode(it.name, "UTF-8") }
+
+    private fun saveStops() {
+        Prefs.setTrip(this, destChain(), nameChain(), Prefs.navActive(this))
+    }
+
+    private fun syncDest() {
+        val last = stops.lastOrNull()
+        if (last == null) {
+            destLng = Double.NaN
+            destLat = Double.NaN
+            destName = ""
+            placeName.text = "搜索或点选目的地"
+            return
+        }
+        destLng = last.lng
+        destLat = last.lat
+        destName = last.name
+        placeName.text = if (stops.size > 1) "${last.name} · ${stops.size - 1} 个途径点" else last.name
+    }
+
+    private fun restoreStops() {
+        val chain = Prefs.destChain(this)
+        if (chain.isBlank()) return
+        val names = Prefs.destNames(this).split("|")
+        chain.split(";").forEachIndexed { i, raw ->
+            val p = raw.split(",")
+            if (p.size != 2) return@forEachIndexed
+            val lng = p[0].toDoubleOrNull() ?: return@forEachIndexed
+            val lat = p[1].toDoubleOrNull() ?: return@forEachIndexed
+            val decoded = names.getOrNull(i)?.let {
+                runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
+            }.orEmpty()
+            stops.add(Stop(lng, lat, decoded.ifBlank { "地点 ${i + 1}" }))
+        }
+        if (stops.isEmpty()) return
+        syncDest()
+        refreshStopChips()
+    }
+
+    private fun toggleVia() {
+        addingVia = !addingVia
+        addVia.text = if (addingVia) "点地图添加" else "加途径点"
+        addVia.setTextColor(ContextCompat.getColor(this, if (addingVia) R.color.on_primary else R.color.accent))
+        addVia.setBackgroundResource(if (addingVia) R.drawable.bg_primary else R.drawable.bg_chip)
+        if (addingVia) meta.text = "下一个点插在终点前面，点途经标签可以删掉"
+    }
+
+    private fun refreshStopChips() {
+        if (!::stopsRow.isInitialized) return
+        stopsRow.removeAllViews()
+        for (i in stops.indices) {
+            val raw = if (i == stops.lastIndex) stops[i].name else "${i + 1} ${stops[i].name}"
+            val chip = TextView(this)
+            chip.text = if (raw.length > 12) raw.take(11) + "…" else raw
+            chip.setTextColor(ContextCompat.getColor(this, R.color.text))
+            chip.textSize = 12f
+            chip.setBackgroundResource(R.drawable.bg_chip)
+            val pad = dp(8)
+            chip.setPadding(pad + dp(2), pad, pad + dp(2), pad)
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.marginEnd = dp(6)
+            chip.layoutParams = lp
+            chip.setOnClickListener { removeStop(i) }
+            stopsRow.addView(chip)
+        }
+    }
+
+    private fun removeStop(index: Int) {
+        if (index !in stops.indices) return
+        stops.removeAt(index)
+        syncDest()
+        saveStops()
+        redrawStopMarkers()
+        refreshStopChips()
+        if (stops.isEmpty()) {
+            clearRouteLine()
+            activeRoute = null
+            meta.text = "点地面、建筑或长按，都能放下目的地"
+            if (riding) stopNav()
+        } else if (riding) {
+            if (NavService.simulating) startSim() else startNav()
+        } else {
+            previewRoute()
+        }
+    }
+
+    private fun redrawStopMarkers() {
+        val map = aMap ?: return
+        viaMarkers.forEach { it.remove() }
+        viaMarkers.clear()
+        if (stops.isEmpty()) {
+            destMarker?.remove()
+            destMarker = null
+            return
+        }
+        val last = stops.last()
+        val pos = GLatLng(last.lat, last.lng)
+        val marker = destMarker
+        if (marker == null) {
+            destMarker = map.addMarker(MarkerOptions().position(pos).title(last.name).zIndex(3f))
+        } else {
+            marker.position = pos
+            marker.title = last.name
+        }
+        for (i in 0 until stops.lastIndex) {
+            val s = stops[i]
+            val pin = map.addMarker(
+                MarkerOptions()
+                    .position(GLatLng(s.lat, s.lng))
+                    .title(s.name)
+                    .icon(BitmapDescriptorFactory.fromBitmap(viaIcon(i + 1)))
+                    .anchor(0.5f, 0.5f)
+                    .zIndex(3f)
+            )
+            if (pin != null) viaMarkers.add(pin)
+        }
+    }
+
+    private fun viaIcon(n: Int): Bitmap {
+        return viaIcons.getOrPut(n) {
+            val size = dp(28)
+            val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            paint.color = Color.parseColor("#E36A12")
+            canvas.drawCircle(size / 2f, size / 2f, size / 2f - 1f, paint)
+            paint.color = Color.WHITE
+            paint.textAlign = Paint.Align.CENTER
+            paint.textSize = size * 0.48f
+            val y = size / 2f - (paint.descent() + paint.ascent()) / 2f
+            canvas.drawText(n.toString(), size / 2f, y, paint)
+            bitmap
+        }
+    }
+
     private var lastPickAt = 0L
 
     private fun pickDestination(lng: Double, lat: Double, name: String?) {
         val now = android.os.SystemClock.elapsedRealtime()
-        val near = !destLng.isNaN() && Geo.haversine(lng, lat, destLng, destLat) < 35
+        val near = !addingVia && !destLng.isNaN() && Geo.haversine(lng, lat, destLng, destLat) < 35
         if (near && now - lastPickAt < 400) {
-            if (!name.isNullOrBlank()) {
-                destName = name
-                placeName.text = name
-                destMarker?.title = name
+            if (!name.isNullOrBlank() && stops.isNotEmpty()) {
+                stops[stops.lastIndex] = stops.last().copy(name = name)
+                syncDest()
+                saveStops()
+                redrawStopMarkers()
             }
             return
         }
@@ -264,20 +419,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setDestination(lng: Double, lat: Double, name: String) {
-        destLng = lng
-        destLat = lat
-        destName = name
-        placeName.text = name
-        val map = aMap ?: return
-        val pos = GLatLng(lat, lng)
-        val marker = destMarker
-        if (marker == null) {
-            destMarker = map.addMarker(MarkerOptions().position(pos).title(name).zIndex(3f))
+        val stop = Stop(lng, lat, name)
+        if (addingVia && stops.isNotEmpty()) {
+            if (stops.size >= 9) {
+                meta.text = "最多 8 个途径点"
+                return
+            }
+            stops.add(stops.lastIndex, stop)
+        } else if (stops.isEmpty()) {
+            stops.add(stop)
         } else {
-            marker.position = pos
-            marker.title = name
+            stops[stops.lastIndex] = stop
         }
-        previewRoute()
+        syncDest()
+        saveStops()
+        redrawStopMarkers()
+        refreshStopChips()
+        if (riding) {
+            if (NavService.simulating) startSim() else startNav()
+        } else {
+            previewRoute()
+        }
     }
 
     private fun resolveName(lng: Double, lat: Double) {
@@ -287,16 +449,19 @@ class MainActivity : AppCompatActivity() {
             val name = withContext(Dispatchers.IO) {
                 runCatching { Amap.placeName(key, lng, lat) }.getOrDefault("地图选点")
             }
-            if (lng != destLng || lat != destLat) return@launch
-            destName = name
-            placeName.text = name
-            destMarker?.title = name
+            val idx = stops.indexOfLast { it.lng == lng && it.lat == lat }
+            if (idx < 0) return@launch
+            stops[idx] = stops[idx].copy(name = name)
+            syncDest()
+            saveStops()
+            redrawStopMarkers()
+            refreshStopChips()
         }
     }
 
     private fun previewRoute() {
         val me = myGcj
-        if (me == null || destLng.isNaN()) {
+        if (me == null || stops.isEmpty()) {
             meta.text = "正在定位，定位后显示骑行路线"
             return
         }
@@ -305,29 +470,30 @@ class MainActivity : AppCompatActivity() {
             meta.text = "点右上角填写 Web 服务 Key 后才能规划路线"
             return
         }
-        meta.text = "正在规划骑行路线"
-        val lng = destLng
-        val lat = destLat
+        meta.text = if (stops.size > 1) "正在规划，含 ${stops.size - 1} 个途径点" else "正在规划骑行路线"
+        val chain = destChain()
+        val pts = stops.map { LatLng(it.lng, it.lat) }
         previewJob?.cancel()
         previewJob = scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val route = Amap.bicycle(key, me, LatLng(lng, lat))
+                    val route = Amap.bicycleThrough(key, me, pts)
                     route.grade = Grade.load(route)
                     route
                 }
             }
-            if (lng != destLng || lat != destLat) return@launch
+            if (chain != destChain()) return@launch
             result.onSuccess { route ->
                 activeRoute = route
                 refreshRouteLine(true)
                 val km = route.distanceM / 1000.0
                 val min = (route.durationSec / 60.0).roundToInt().coerceAtLeast(1)
                 val climb = route.grade?.ascentM ?: 0
+                val via = if (stops.size > 1) " · ${stops.size - 1} 个途径点" else ""
                 meta.text = if (climb >= 20) {
-                    "%.1f 公里 · 爬升 %d 米 · 约 %d 分钟".format(km, climb, min)
+                    "%.1f 公里 · 爬升 %d 米 · 约 %d 分钟%s".format(km, climb, min, via)
                 } else {
-                    "%.1f 公里 · 骑行约 %d 分钟".format(km, min)
+                    "%.1f 公里 · 骑行约 %d 分钟%s".format(km, min, via)
                 }
             }.onFailure {
                 clearRouteLine()
@@ -475,7 +641,9 @@ class MainActivity : AppCompatActivity() {
         meta.text = "正在导航，定位发往码表"
         (findViewById<View>(R.id.start) as TextView).text = "导航中"
         val intent = Intent(this, NavService::class.java).setAction(NavService.ACTION_NAV)
-        intent.putExtra(NavService.EXTRA_DEST, "$destLng,$destLat")
+        saveStops()
+        Prefs.setNavActive(this, true)
+        intent.putExtra(NavService.EXTRA_DEST, destChain())
         intent.putExtra(NavService.EXTRA_NAME, destName)
         ContextCompat.startForegroundService(this, intent)
     }
@@ -501,7 +669,9 @@ class MainActivity : AppCompatActivity() {
         meta.text = "模拟全程，拖动滑条可以改速度"
         (findViewById<View>(R.id.simulate) as TextView).text = "模拟中"
         val intent = Intent(this, NavService::class.java).setAction(NavService.ACTION_SIM)
-        intent.putExtra(NavService.EXTRA_DEST, "$destLng,$destLat")
+        saveStops()
+        Prefs.setNavActive(this, true)
+        intent.putExtra(NavService.EXTRA_DEST, destChain())
         intent.putExtra(NavService.EXTRA_NAME, destName)
         ContextCompat.startForegroundService(this, intent)
     }
@@ -516,6 +686,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopNav() {
         riding = false
+        Prefs.setNavActive(this, false)
         (findViewById<View>(R.id.start) as TextView).text = "开始导航"
         (findViewById<View>(R.id.simulate) as TextView).text = "模拟全程"
         startService(Intent(this, NavService::class.java).setAction(NavService.ACTION_STOP))
@@ -740,6 +911,16 @@ class MainActivity : AppCompatActivity() {
         mapView?.onResume()
         NavState.listen(stateListener)
         renderState()
+        NavService.currentRide?.let { ride ->
+            activeRoute = ride
+            refreshRouteLine(false)
+        }
+        if (Prefs.navActive(this) && !NavService.running && stops.isNotEmpty() &&
+            android.os.SystemClock.elapsedRealtime() - navKickAt > 4000
+        ) {
+            navKickAt = android.os.SystemClock.elapsedRealtime()
+            startNav()
+        }
         NavService.routeListener = { ride ->
             activeRoute = ride
             refreshRouteLine(false)

@@ -9,6 +9,14 @@ import java.util.Locale
 
 data class LatLng(val lng: Double, val lat: Double)
 
+/** 整句就是转弯动作，不是路名。路名里带“转”（转塘路）不能算。 */
+fun maneuverWord(text: String): Boolean {
+    val s = text.trim()
+    if (s.isEmpty() || s.length > 8) return false
+    return listOf("左转", "右转", "直行", "掉头", "偏左", "偏右", "到达", "出发", "向左", "向右", "稍向")
+        .any { s.contains(it) }
+}
+
 data class RideStep(
     val road: String,
     val action: String,
@@ -140,10 +148,14 @@ data class RideRoute(
             else -> upcoming.endAlong
         }
         val distTurn = (cueAt - along).coerceAtLeast(0.0)
+        val road = upcoming?.road?.trim().orEmpty()
+        val action = upcoming?.action?.trim().orEmpty()
+        /* 路名只用路。动作词（左转）会在中间路口被改成直行，不能再拿来当文字。 */
         val name = when {
             upcoming == null -> "终点"
-            upcoming.road.isNotBlank() -> upcoming.road
-            upcoming.action.isNotBlank() -> upcoming.action
+            road.isNotBlank() && !maneuverWord(road) -> road
+            maneuver == 1 -> "直行"
+            action.isNotBlank() -> action
             else -> ""
         }
         val signManeuver = turn?.maneuver ?: 0
@@ -453,6 +465,54 @@ object Amap {
         val distance = cum.lastOrNull() ?: path.optDouble("distance", 0.0)
         val duration = path.optDouble("duration", 0.0)
         return RideRoute(distance, duration, pts, cum, steps)
+    }
+
+    /** 骑行接口没有途径点，按顺序把每一段接起来。最后一点是终点。 */
+    fun bicycleThrough(key: String, origin: LatLng, stops: List<LatLng>): RideRoute {
+        if (stops.isEmpty()) throw IllegalStateException("没有目的地")
+        if (stops.size == 1) return bicycle(key, origin, stops[0])
+        var from = origin
+        val parts = ArrayList<RideRoute>()
+        for (stop in stops) {
+            val leg = bicycle(key, from, stop)
+            if (leg.points.size >= 2) parts.add(leg)
+            from = stop
+        }
+        if (parts.isEmpty()) throw IllegalStateException("没有找到骑行路线。把目的地点在道路附近。")
+        if (parts.size == 1) return parts[0]
+        return joinRoutes(parts)
+    }
+
+    private fun joinRoutes(parts: List<RideRoute>): RideRoute {
+        val pts = ArrayList<LatLng>()
+        val steps = ArrayList<RideStep>()
+        var duration = 0.0
+        for (part in parts) {
+            val skip = if (pts.isNotEmpty() && part.points.isNotEmpty() &&
+                pts.last().lng == part.points.first().lng && pts.last().lat == part.points.first().lat
+            ) 1 else 0
+            val startIndex = pts.size
+            for (i in skip until part.points.size) pts.add(part.points[i])
+            for (step in part.steps) {
+                steps.add(step.copy(endIndex = startIndex + (step.endIndex - skip)))
+            }
+            duration += part.durationSec
+        }
+        val cum = ArrayList<Double>(pts.size)
+        var walked = 0.0
+        for (i in pts.indices) {
+            if (i > 0) walked += Geo.haversine(pts[i - 1].lng, pts[i - 1].lat, pts[i].lng, pts[i].lat)
+            cum.add(walked)
+        }
+        if (cum.isNotEmpty()) {
+            val last = cum.lastIndex
+            for (i in steps.indices) {
+                val endAt = steps[i].endIndex.coerceIn(0, last)
+                val startAt = if (i == 0) 0.0 else cum[steps[i - 1].endIndex.coerceIn(0, last)]
+                steps[i] = steps[i].copy(startAlong = startAt, endAlong = cum[endAt], endIndex = endAt)
+            }
+        }
+        return RideRoute(cum.lastOrNull() ?: 0.0, duration, pts, cum, steps)
     }
 
     /** 驾车路线的一段：折线、这段里的红绿灯个数、段尾是否转弯。 */

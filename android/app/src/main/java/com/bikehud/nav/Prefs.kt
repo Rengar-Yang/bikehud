@@ -14,6 +14,9 @@ object Prefs {
     private const val BUILDINGS = "buildings"
     private const val AMAP_POI = "amap_poi"
     private const val DEV_MODE = "dev_mode"
+    private const val DEST = "dest_chain"
+    private const val DEST_NAMES = "dest_names"
+    private const val NAV_ON = "nav_on"
 
     fun amapKey(context: Context): String = read(context, AMAP_KEY)
 
@@ -81,6 +84,23 @@ object Prefs {
     fun devMode(context: Context): Boolean = sp(context).getBoolean(DEV_MODE, false)
 
     fun setDevMode(context: Context, on: Boolean) = sp(context).edit().putBoolean(DEV_MODE, on).apply()
+
+    fun destChain(context: Context): String = read(context, DEST)
+
+    fun destNames(context: Context): String = read(context, DEST_NAMES)
+
+    fun navActive(context: Context): Boolean = sp(context).getBoolean(NAV_ON, false)
+
+    fun setNavActive(context: Context, on: Boolean) = sp(context).edit().putBoolean(NAV_ON, on).apply()
+
+    /** chain 是 lng,lat;lng,lat，names 是 URL 编码后用 | 隔开。 */
+    fun setTrip(context: Context, chain: String, names: String, active: Boolean) {
+        sp(context).edit()
+            .putString(DEST, chain.trim())
+            .putString(DEST_NAMES, names.trim())
+            .putBoolean(NAV_ON, active)
+            .apply()
+    }
 
     private fun sp(context: Context): SharedPreferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 

@@ -109,6 +109,7 @@ class NavService : Service() {
     /** 这次转弯的弯心里程。还没到弯心时，不允许提示变成下一条直行。 */
     private var turnLockAlong = -1.0
     private var turnLockManeuver = 0
+    private var turnLockName = ""
     private var turnLockEpoch = -1
     private var shownBearing = -1.0
     private var weatherTryAt = 0L
@@ -172,6 +173,8 @@ class NavService : Service() {
             ACTION_STOP -> {
                 simulating = false
                 simPoint = null
+                currentRide = null
+                Prefs.setNavActive(this, false)
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -188,11 +191,15 @@ class NavService : Service() {
             ACTION_NAV, ACTION_SIM -> {
                 destText = intent.getStringExtra(EXTRA_DEST)?.trim().orEmpty()
                 val name = intent.getStringExtra(EXTRA_NAME)?.trim().orEmpty()
+                if (destText.isNotEmpty()) {
+                    Prefs.setTrip(this, destText, Prefs.destNames(this), true)
+                }
                 simulating = intent.action == ACTION_SIM
                 simAlong = 0.0
                 simPoint = null
                 simPosted = -1
                 route = null
+                currentRide = null
                 features = null
                 tripTotal = 0.0
                 lastPm = 0
@@ -205,6 +212,17 @@ class NavService : Service() {
                     name.isNotEmpty() -> "正在规划：$name"
                     else -> "正在规划"
                 })
+            }
+            null -> {
+                if (destText.isEmpty() && Prefs.navActive(this)) {
+                    val saved = Prefs.destChain(this)
+                    if (saved.isNotEmpty()) {
+                        destText = saved
+                        connect()
+                        listenLocation()
+                        post("继续上次导航")
+                    }
+                }
             }
         }
         return START_STICKY
@@ -220,6 +238,7 @@ class NavService : Service() {
         ble.disconnect()
         simulating = false
         simPoint = null
+        currentRide = null
         NavState.connected = false
         NavState.bleText = "蓝牙已断开"
         NavState.hasRoute = false
@@ -519,10 +538,16 @@ class NavService : Service() {
                     return@launch
                 }
                 post(if (current == null) "正在向高德规划路线" else "偏离路线，正在重新规划")
-                val target = parsePoint(dest) ?: Amap.geocode(key, dest)
-                val built = Amap.bicycle(key, here, target)
+                val stops = parseStops(dest)
+                val built = if (stops.size >= 2) {
+                    Amap.bicycleThrough(key, here, stops)
+                } else {
+                    val target = stops.firstOrNull() ?: parsePoint(dest) ?: Amap.geocode(key, dest)
+                    Amap.bicycle(key, here, target)
+                }
                 val feats = RouteFeatures(built)
                 route = built
+                currentRide = built
                 features = feats
                 routeEpoch++
                 gpsGrade = 127
@@ -558,6 +583,11 @@ class NavService : Service() {
         }
     }
 
+    private fun parseStops(text: String): List<LatLng> {
+        if (!text.contains(";")) return listOfNotNull(parsePoint(text))
+        return text.split(";").mapNotNull { parsePoint(it) }
+    }
+
     private fun parsePoint(text: String): LatLng? {
         val p = text.split(",")
         if (p.size != 2) return null
@@ -576,21 +606,26 @@ class NavService : Service() {
         if (turnLockEpoch != routeEpoch) {
             turnLockAlong = -1.0
             turnLockManeuver = 0
+            turnLockName = ""
             turnLockEpoch = routeEpoch
         }
         if (raw.maneuver in 2..6 && raw.signDist in 0.0..80.0) {
             turnLockAlong = raw.along + raw.signDist
             turnLockManeuver = raw.maneuver
+            turnLockName = raw.name
         }
         if (turnLockAlong >= 0.0 && raw.along >= turnLockAlong) {
             turnLockAlong = -1.0
             turnLockManeuver = 0
+            turnLockName = ""
             return guided
         }
         if (turnLockAlong >= 0.0 && guided.maneuver !in 2..6) {
+            val name = if (maneuverWord(guided.name) && turnLockName.isNotBlank()) turnLockName else guided.name
             return guided.copy(
                 maneuver = turnLockManeuver,
-                distTurn = (turnLockAlong - raw.along).coerceAtLeast(0.0)
+                distTurn = (turnLockAlong - raw.along).coerceAtLeast(0.0),
+                name = name
             )
         }
         return guided
@@ -1261,5 +1296,6 @@ class NavService : Service() {
         @Volatile var simRate = 8.0
         @Volatile var running = false
         @Volatile var statusText = "未启动"
+        @Volatile var currentRide: RideRoute? = null
     }
 }

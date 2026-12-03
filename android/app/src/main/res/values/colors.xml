@@ -21,4 +21,5 @@
     <color name="switch_thumb_off">#FFFFFF</color>
     <color name="switch_track_off">#C9D3E0</color>
     <color name="route">#2F7BFF</color>
+    <color name="icon_bg">#10243A</color>
 </resources>

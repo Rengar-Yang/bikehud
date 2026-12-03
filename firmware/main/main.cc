@@ -168,13 +168,16 @@ static void battery_read(void)
         return;
     }
     int value = sum / n + 80;
-    const int adc_tab[] = {2030, 2134, 2252, 2370, 2488, 2606};
-    const int pct_tab[] = {0, 20, 40, 60, 80, 100};
+    /* 满电实测只到旧表的 70–80（大约 2460）。旧表把 2030 记成 0，之后还能骑约半小时。
+     * 锂电池开头电压掉得快、中间很平，线性换算就会前快后慢。
+     * 2460 记满电，1880 才记空，中间把百分比摊开。 */
+    const int adc_tab[] = {1880, 1960, 2040, 2120, 2200, 2280, 2360, 2460};
+    const int pct_tab[] = {0, 8, 16, 32, 50, 70, 88, 100};
     int pct = 0;
-    if (value >= adc_tab[5]) {
+    if (value >= adc_tab[7]) {
         pct = 100;
     } else if (value > adc_tab[0]) {
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 7; i++) {
             if (value >= adc_tab[i] && value < adc_tab[i + 1]) {
                 pct = pct_tab[i] + (value - adc_tab[i]) * (pct_tab[i + 1] - pct_tab[i]) / (adc_tab[i + 1] - adc_tab[i]);
                 break;
@@ -1353,6 +1356,21 @@ static void swap_image(void)
     back ^= 1;
 }
 
+/* 箭头看 maneuver。路名如果还停在“左转”，直行时改成直行，避免图标和文字各说各的。 */
+static const char *cue_name(const nav_view_t *nav)
+{
+    const char *name = nav->name;
+    if (!name[0]) {
+        return "沿路线行驶";
+    }
+    if (nav->maneuver <= 1 &&
+        (strcmp(name, "左转") == 0 || strcmp(name, "右转") == 0 || strcmp(name, "掉头") == 0 ||
+         strcmp(name, "偏左") == 0 || strcmp(name, "偏右") == 0)) {
+        return "直行";
+    }
+    return name;
+}
+
 static const char *route_line2(const nav_view_t *nav, char *buf, size_t n)
 {
     char note[28];
@@ -1363,7 +1381,7 @@ static const char *route_line2(const nav_view_t *nav, char *buf, size_t n)
     } else if (nav->fresh && (nav->ahead_kind == 1 || nav->ahead_kind == 2) && nav->ahead_dist <= 800) {
         snprintf(note, sizeof(note), "前方%s坡%um", nav->ahead_kind == 1 ? "上" : "下", (unsigned)nav->ahead_dist);
     }
-    const char *name = nav->name[0] ? nav->name : "沿路线行驶";
+    const char *name = cue_name(nav);
     if (!note[0]) {
         return name;
     }
@@ -1579,7 +1597,7 @@ static void update_dash(const nav_view_t *nav, float speed)
     bool routing = (nav->flags & NAV_FLAG_ROUTE) && nav->fresh;
     /* 导航时这一行放路名：只在换路时才变，滚动不会被打断 */
     if (routing && nav->name[0]) {
-        set_text(dash_max, nav->name);
+        set_text(dash_max, cue_name(nav));
     } else {
         snprintf(buf, sizeof(buf), "最高 %.0f", max_kmh);
         set_text(dash_max, buf);

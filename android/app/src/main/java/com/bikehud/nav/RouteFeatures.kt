@@ -118,7 +118,8 @@ class RouteFeatures(val route: RideRoute) {
             if (lo < js.size && js[lo] < limit && js[lo] < at) at = js[lo]
         }
         if (at == Double.POSITIVE_INFINITY) return base
-        return base.copy(distTurn = (at - along).coerceAtLeast(0.0), maneuver = 1)
+        val shown = if (maneuverWord(base.name)) "直行" else base.name
+        return base.copy(distTurn = (at - along).coerceAtLeast(0.0), maneuver = 1, name = shown)
     }
 
     /** 路线穿过支路的位置。同一路口的多次相交合成一个。 */

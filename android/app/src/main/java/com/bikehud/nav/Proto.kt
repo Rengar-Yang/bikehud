@@ -76,10 +76,10 @@ object Proto {
         val aheadRise: Int = 0
     )
 
-    fun nav(n: Nav): ByteArray {
+    fun nav(n: Nav, profile: GradeProfile? = null): ByteArray {
         val raw = n.name.toByteArray(Charsets.UTF_8)
         val len = utf8Fit(raw, 31)
-        val out = ByteArray(NAV_LEN)
+        val out = ByteArray(if (profile == null) NAV_LEN else NAV_LEN + 4)
         out[0] = 0x01
         put16(out, 1, n.speedX10)
         put16(out, 3, n.bearingX10)
@@ -105,6 +105,10 @@ object Proto {
         out[73] = n.aheadKind.coerceIn(0, 2).toByte()
         put16(out, 74, n.aheadDist.coerceIn(0, NONE16))
         out[76] = n.aheadRise.coerceIn(0, 255).toByte()
+        if (profile != null) {
+            put16(out, 77, profile.ascentM.coerceIn(0, NONE16 - 1))
+            put16(out, 79, profile.descentM.coerceIn(0, NONE16 - 1))
+        }
         return out
     }
 

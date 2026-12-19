@@ -72,7 +72,12 @@ class MainActivity : AppCompatActivity() {
     private val stops = ArrayList<Stop>()
     private val viaMarkers = ArrayList<Marker>()
     private val viaIcons = HashMap<Int, Bitmap>()
-    private var addingVia = false
+    // null = destination, -1 = new waypoint, otherwise the waypoint being replaced.
+    private var viaIndex: Int? = null
+    private val addingVia get() = viaIndex != null
+    private var expanded = true
+    private lateinit var tipsScroll: android.widget.ScrollView
+    private lateinit var clearSearch: TextView
     private var navKickAt = 0L
     private lateinit var addVia: TextView
     private lateinit var stopsRow: LinearLayout
@@ -103,6 +108,8 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         search = findViewById(R.id.search)
         tipsBox = findViewById(R.id.tips)
+        tipsScroll = findViewById(R.id.tipsScroll)
+        clearSearch = findViewById(R.id.clearSearch)
         placeName = findViewById(R.id.placeName)
         meta = findViewById(R.id.meta)
         status = findViewById(R.id.status)
@@ -112,8 +119,35 @@ class MainActivity : AppCompatActivity() {
         addVia = findViewById(R.id.addVia)
         stopsRow = findViewById(R.id.stopsRow)
         status.text = NavService.statusText
-        addVia.setOnClickListener { toggleVia() }
-        restoreStops()
+        addVia.setOnClickListener { editVia(if (addingVia) null else -1) }
+        findViewById<View>(R.id.clearVia).setOnClickListener {
+            confirm("清空所有途经点？", "保留终点并重新规划路线", "清空") { removeStop(0, true) }
+        }
+        findViewById<View>(R.id.origin).setOnClickListener {
+            expanded = !expanded
+            refreshStops()
+        }
+        clearSearch.setOnClickListener {
+            when {
+                addingVia -> editVia(null)
+                stops.isNotEmpty() && search.text.toString() == destName -> confirmEnd()
+                else -> search.text.clear()
+            }
+        }
+        search.setOnEditorActionListener { _, action, _ ->
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) false
+            else {
+                hideKeyboard()
+                scheduleSearch()
+                true
+            }
+        }
+        riding = NavService.running && (Prefs.navActive(this) || NavService.simulating)
+        expanded = !riding
+        if (riding || savedInstanceState?.getBoolean("planning") == true) {
+            restoreStops()
+        } else Prefs.setTrip(this, "", "", false)
+        refreshStops()
         findViewById<View>(R.id.settings).setOnClickListener { showKeys() }
         findViewById<View>(R.id.settings).setOnLongClickListener {
             askDevMode()
@@ -122,9 +156,24 @@ class MainActivity : AppCompatActivity() {
         applyDevMode()
         findViewById<View>(R.id.chip).setOnClickListener { connectBoard() }
         findViewById<View>(R.id.weather).setOnClickListener { showWeather() }
-        findViewById<View>(R.id.start).setOnClickListener { startNav() }
+        findViewById<View>(R.id.start).setOnClickListener {
+            if (addingVia) {
+                hideKeyboard()
+                hideTips()
+                meta.text = "点地图选择途经点，或点顶部取消"
+            } else if (riding) {
+                if (!follow) recenter() else activeRoute?.let {
+                    follow = false
+                    updateStartButton()
+                    fit(it.points)
+                } ?: recenter()
+            } else if (stops.isEmpty()) {
+                search.requestFocus()
+                getSystemService(InputMethodManager::class.java).showSoftInput(search, 0)
+            } else startNav()
+        }
         findViewById<View>(R.id.simulate).setOnClickListener { startSim() }
-        findViewById<View>(R.id.stop).setOnClickListener { stopNav() }
+        findViewById<View>(R.id.stop).setOnClickListener { confirmEnd() }
         locate.setOnClickListener { recenter() }
         val rateLabel = findViewById<TextView>(R.id.rateLabel)
         val rateBar = findViewById<SeekBar>(R.id.rateBar)
@@ -144,7 +193,24 @@ class MainActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: android.text.Editable?) {
                 if (suppressSearch) return
+                updateClear()
                 scheduleSearch()
+            }
+        })
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    addingVia || search.hasFocus() || tipsScroll.visibility == View.VISIBLE ||
+                        search.text.toString() != destName -> editVia(null)
+                    expanded && stops.size > 1 -> {
+                        expanded = false
+                        refreshStops()
+                    }
+                    else -> {
+                        isEnabled = false
+                        try { onBackPressedDispatcher.onBackPressed() } finally { isEnabled = true }
+                    }
+                }
             }
         })
         card.post { placeLocate() }
@@ -210,9 +276,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun scheduleSearch() {
         searchJob?.cancel()
+        tipsScroll.visibility = View.GONE
         val word = search.text.toString().trim()
         if (word.length < 1) {
-            tipsBox.visibility = View.GONE
+            tipsScroll.visibility = View.GONE
             return
         }
         searchJob = scope.launch {
@@ -233,19 +300,20 @@ class MainActivity : AppCompatActivity() {
     private fun showTips(places: List<Amap.Place>) {
         tipsBox.removeAllViews()
         if (places.isEmpty()) {
-            tipsBox.visibility = View.GONE
+            meta.text = "没有找到地点，试试街道名或附近地标"
+            tipsScroll.visibility = View.GONE
             return
         }
-        tipsBox.visibility = View.VISIBLE
+        tipsScroll.visibility = View.VISIBLE
+        tipsScroll.scrollTo(0, 0)
+        tipsScroll.layoutParams = tipsScroll.layoutParams.apply {
+            height = minOf(dp(220), dp(68) * places.size, resources.displayMetrics.heightPixels / 3)
+        }
         for (place in places) {
             val row = layoutInflater.inflate(R.layout.item_tip, tipsBox, false)
             row.findViewById<TextView>(R.id.tipName).text = place.name
             row.findViewById<TextView>(R.id.tipDetail).text = place.detail
             row.setOnClickListener {
-                suppressSearch = true
-                search.setText(place.name)
-                search.setSelection(place.name.length)
-                suppressSearch = false
                 hideTips()
                 hideKeyboard()
                 setDestination(place.lng, place.lat, place.name)
@@ -274,12 +342,13 @@ class MainActivity : AppCompatActivity() {
         destLng = last.lng
         destLat = last.lat
         destName = last.name
-        placeName.text = if (stops.size > 1) "${last.name} · ${stops.size - 1} 个途径点" else last.name
+        placeName.text = if (stops.size > 1) "${last.name} · ${stops.size - 1} 个途经点" else last.name
     }
 
     private fun restoreStops() {
         val chain = Prefs.destChain(this)
         if (chain.isBlank()) return
+        stops.clear()
         val names = Prefs.destNames(this).split("|")
         chain.split(";").forEachIndexed { i, raw ->
             val p = raw.split(",")
@@ -293,51 +362,158 @@ class MainActivity : AppCompatActivity() {
         }
         if (stops.isEmpty()) return
         syncDest()
-        refreshStopChips()
+        refreshStops()
     }
 
-    private fun toggleVia() {
-        addingVia = !addingVia
-        addVia.text = if (addingVia) "点地图添加" else "加途径点"
-        addVia.setTextColor(ContextCompat.getColor(this, if (addingVia) R.color.on_primary else R.color.accent))
-        addVia.setBackgroundResource(if (addingVia) R.drawable.bg_primary else R.drawable.bg_chip)
-        if (addingVia) meta.text = "下一个点插在终点前面，点途经标签可以删掉"
+    private fun confirm(title: String, detail: String, action: String, run: () -> Unit) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(detail)
+            .setNegativeButton("取消", null).setPositiveButton(action) { _, _ -> run() }.show()
     }
 
-    private fun refreshStopChips() {
-        if (!::stopsRow.isInitialized) return
-        stopsRow.removeAllViews()
-        for (i in stops.indices) {
-            val raw = if (i == stops.lastIndex) stops[i].name else "${i + 1} ${stops[i].name}"
-            val chip = TextView(this)
-            chip.text = if (raw.length > 12) raw.take(11) + "…" else raw
-            chip.setTextColor(ContextCompat.getColor(this, R.color.text))
-            chip.textSize = 12f
-            chip.setBackgroundResource(R.drawable.bg_chip)
-            val pad = dp(8)
-            chip.setPadding(pad + dp(2), pad, pad + dp(2), pad)
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            lp.marginEnd = dp(6)
-            chip.layoutParams = lp
-            chip.setOnClickListener { removeStop(i) }
-            stopsRow.addView(chip)
+    private fun confirmEnd() {
+        if (riding) {
+            confirm("结束本次导航？", "将停止码表导航并清空本次路线。", "结束导航") { stopNav() }
+        } else if (stops.isNotEmpty()) {
+            confirm("清空路线？", "将移除终点和所有途经点。", "清空") { removeStop(stops.lastIndex) }
         }
     }
 
-    private fun removeStop(index: Int) {
+    private fun updateClear() {
+        clearSearch.visibility = if (addingVia || search.text.isNotEmpty()) View.VISIBLE else View.GONE
+        val clearRoute = stops.isNotEmpty() && search.text.toString() == destName
+        clearSearch.contentDescription = when {
+            addingVia -> "取消编辑途经点"
+            clearRoute && riding -> "结束导航"
+            clearRoute -> "清空路线"
+            else -> "清除搜索"
+        }
+    }
+
+    private fun setQuery(text: String) {
+        suppressSearch = true
+        search.setText(text)
+        search.setSelection(text.length)
+        suppressSearch = false
+        updateClear()
+    }
+
+    private fun editVia(index: Int?) {
+        hideTips()
+        viaIndex = index
+        expanded = index == null && !riding
+        if (index == null) {
+            hideKeyboard()
+            if (meta.text.startsWith("点地图选择途经点")) meta.text = "已取消编辑"
+        }
+        setQuery(index?.let { stops.getOrNull(it)?.name.orEmpty() } ?: destName)
+        refreshStops()
+        if (index != null) {
+            search.requestFocus()
+            search.selectAll()
+            search.post { getSystemService(InputMethodManager::class.java).showSoftInput(search, 0) }
+        }
+    }
+
+    private fun refreshStops() {
+        val count = (stops.size - 1).coerceAtLeast(0)
+        val origin = findViewById<TextView>(R.id.origin)
+        findViewById<View>(R.id.originRow).visibility = if (stops.isEmpty()) View.GONE else View.VISIBLE
+        origin.text = when {
+            addingVia -> "终点 · $destName"
+            count == 0 -> "●  我的位置"
+            expanded -> "●  我的位置  ▴"
+            else -> "●  我的位置 · ${count}途经  ▾"
+        }
+        origin.setSingleLine()
+        origin.ellipsize = android.text.TextUtils.TruncateAt.END
+        origin.isEnabled = count > 0 && !addingVia
+        origin.contentDescription = if (count == 0 || addingVia) origin.text else
+            if (expanded) "收起途经点" else "展开 $count 个途经点"
+        findViewById<View>(R.id.clearVia).visibility =
+            if (count > 1 && expanded && !addingVia) View.VISIBLE else View.GONE
+        addVia.text = if (addingVia) "取消" else "＋ 途经点"
+        addVia.visibility = if (count >= 8 && !addingVia) View.GONE else View.VISIBLE
+        val index = viaIndex
+        findViewById<TextView>(R.id.searchRole).text = when {
+            index == null -> "终"
+            index < 0 -> "途经${count + 1}"
+            else -> "途经${index + 1}"
+        }
+        search.hint = if (addingVia) "搜索或点地图选途经点" else "想骑去哪里？"
+        if (!addingVia && !search.hasFocus() && search.text.toString() != destName) setQuery(destName)
+        updateClear()
+        val scroll = findViewById<android.widget.ScrollView>(R.id.viaScroll)
+        scroll.visibility = if (expanded && count > 0) View.VISIBLE else View.GONE
+        scroll.layoutParams = scroll.layoutParams.apply { height = dp(46 * minOf(count, 3)) }
+        stopsRow.removeAllViews()
+        if (expanded) for (i in 0 until count) {
+            val row = LinearLayout(this).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
+            fun cell(label: String, description: String, width: Int, weight: Float = 0f, action: () -> Unit) {
+                row.addView(TextView(this).apply {
+                    text = label
+                    contentDescription = description
+                    setSingleLine()
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    gravity = if (weight > 0) android.view.Gravity.CENTER_VERTICAL else android.view.Gravity.CENTER
+                    textSize = if (weight > 0) 15f else 20f
+                    setTextColor(ContextCompat.getColor(context, if (weight > 0) R.color.text else R.color.text2))
+                    setOnClickListener { action() }
+                }, LinearLayout.LayoutParams(dp(width), dp(46), weight))
+            }
+            val name = stops[i].name
+            cell("  ${i + 1}   $name", "修改途经点${i + 1} $name", 0, 1f) { editVia(i) }
+            if (i > 0) cell("↑", "上移$name", 44) { moveVia(i, i - 1) }
+            if (i + 1 < count) cell("↓", "下移$name", 44) { moveVia(i, i + 1) }
+            cell("×", "删除$name", 46) { removeStop(i) }
+            stopsRow.addView(row)
+        }
+        updateStartButton()
+        findViewById<View>(R.id.stop).visibility = if (riding) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.simulate).visibility = if (devMode && !riding && !addingVia) View.VISIBLE else View.GONE
+    }
+
+    private fun updateStartButton() {
+        findViewById<TextView>(R.id.start).apply {
+            text = when {
+                addingVia -> "地图选点"
+                riding && !follow -> "返回跟随"
+                riding -> "路线全览"
+                stops.isEmpty() -> "选择终点"
+                else -> "开始导航"
+            }
+        }
+    }
+
+    private fun moveVia(from: Int, to: Int) {
+        java.util.Collections.swap(stops, from, to)
+        commitStops()
+    }
+
+    private fun removeStop(index: Int, allVia: Boolean = false) {
         if (index !in stops.indices) return
-        stops.removeAt(index)
+        viaIndex = null
+        previewJob?.cancel()
+        when {
+            allVia -> stops.subList(0, stops.lastIndex).clear()
+            index == stops.lastIndex -> stops.clear()
+            else -> stops.removeAt(index)
+        }
+        commitStops()
+    }
+
+    private fun commitStops() {
+        hideTips()
+        hideKeyboard()
+        viaIndex = null
+        previewJob?.cancel()
         syncDest()
         saveStops()
         redrawStopMarkers()
-        refreshStopChips()
+        refreshStops()
         if (stops.isEmpty()) {
             clearRouteLine()
             activeRoute = null
-            meta.text = "点地面、建筑或长按，都能放下目的地"
+            meta.text = "搜索地点，或在地图上点选终点"
             if (riding) stopNav()
         } else if (riding) {
             if (NavService.simulating) startSim() else startNav()
@@ -396,9 +572,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var lastPickAt = 0L
+    private var lastViaPick: LatLng? = null
 
     private fun pickDestination(lng: Double, lat: Double, name: String?) {
+        if (riding && !addingVia) {
+            if (search.hasFocus() || tipsScroll.visibility == View.VISIBLE) editVia(null)
+            return
+        }
         val now = android.os.SystemClock.elapsedRealtime()
+        val via = lastViaPick
+        if (!addingVia && via != null && now - lastPickAt < 400 &&
+            Geo.haversine(lng, lat, via.lng, via.lat) < 35) return
+        lastViaPick = if (addingVia) LatLng(lng, lat) else null
         val near = !addingVia && !destLng.isNaN() && Geo.haversine(lng, lat, destLng, destLat) < 35
         if (near && now - lastPickAt < 400) {
             if (!name.isNullOrBlank() && stops.isNotEmpty()) {
@@ -406,6 +591,7 @@ class MainActivity : AppCompatActivity() {
                 syncDest()
                 saveStops()
                 redrawStopMarkers()
+                refreshStops()
             }
             return
         }
@@ -415,30 +601,33 @@ class MainActivity : AppCompatActivity() {
         hideKeyboard()
         val title = if (name.isNullOrBlank()) "地图选点" else name
         setDestination(lng, lat, title)
-        if (name.isNullOrBlank()) resolveName(lng, lat)
+        if (name.isNullOrBlank() && stops.any { it.lng == lng && it.lat == lat && it.name == "地图选点" }) resolveName(lng, lat)
     }
 
     private fun setDestination(lng: Double, lat: Double, name: String) {
         val stop = Stop(lng, lat, name)
-        if (addingVia && stops.isNotEmpty()) {
-            if (stops.size >= 9) {
-                meta.text = "最多 8 个途径点"
-                return
-            }
-            stops.add(stops.lastIndex, stop)
-        } else if (stops.isEmpty()) {
-            stops.add(stop)
-        } else {
-            stops[stops.lastIndex] = stop
+        val index = viaIndex
+        val at = when (index) {
+            null, -1 -> stops.lastIndex
+            else -> index
         }
-        syncDest()
-        saveStops()
-        redrawStopMarkers()
-        refreshStopChips()
-        if (riding) {
-            if (NavService.simulating) startSim() else startNav()
-        } else {
-            previewRoute()
+        val next = if (index == -1) at else at + 1
+        if (listOfNotNull(stops.getOrNull(at - 1), stops.getOrNull(next)).any {
+                Geo.haversine(lng, lat, it.lng, it.lat) < 5.0
+            }) {
+            meta.text = "和相邻地点太近，请换个位置"
+            return
+        }
+        when {
+            index != null && index >= 0 -> stops[index] = stop
+            index != null && stops.isNotEmpty() && stops.size < 9 -> stops.add(stops.lastIndex, stop)
+            stops.isEmpty() -> stops.add(stop)
+            else -> stops[stops.lastIndex] = stop
+        }
+        expanded = !riding
+        commitStops()
+        if (index == -1) findViewById<android.widget.ScrollView>(R.id.viaScroll).apply {
+            post { fullScroll(View.FOCUS_DOWN) }
         }
     }
 
@@ -450,12 +639,12 @@ class MainActivity : AppCompatActivity() {
                 runCatching { Amap.placeName(key, lng, lat) }.getOrDefault("地图选点")
             }
             val idx = stops.indexOfLast { it.lng == lng && it.lat == lat }
-            if (idx < 0) return@launch
+            if (idx < 0 || stops[idx].name != "地图选点") return@launch
             stops[idx] = stops[idx].copy(name = name)
             syncDest()
             saveStops()
             redrawStopMarkers()
-            refreshStopChips()
+            refreshStops()
         }
     }
 
@@ -470,7 +659,7 @@ class MainActivity : AppCompatActivity() {
             meta.text = "点右上角填写 Web 服务 Key 后才能规划路线"
             return
         }
-        meta.text = if (stops.size > 1) "正在规划，含 ${stops.size - 1} 个途径点" else "正在规划骑行路线"
+        meta.text = if (stops.size > 1) "正在规划，含 ${stops.size - 1} 个途经点" else "正在规划骑行路线"
         val chain = destChain()
         val pts = stops.map { LatLng(it.lng, it.lat) }
         previewJob?.cancel()
@@ -488,10 +677,10 @@ class MainActivity : AppCompatActivity() {
                 refreshRouteLine(true)
                 val km = route.distanceM / 1000.0
                 val min = (route.durationSec / 60.0).roundToInt().coerceAtLeast(1)
-                val climb = route.grade?.ascentM ?: 0
-                val via = if (stops.size > 1) " · ${stops.size - 1} 个途径点" else ""
-                meta.text = if (climb >= 20) {
-                    "%.1f 公里 · 爬升 %d 米 · 约 %d 分钟%s".format(km, climb, min, via)
+                val profile = route.grade
+                val via = if (stops.size > 1) " · ${stops.size - 1} 个途经点" else ""
+                meta.text = if (profile != null) {
+                    "%.1f 公里 · 约 %d 分钟%s\n爬升 %d 米 · 下降 %d 米".format(km, min, via, profile.ascentM, profile.descentM)
                 } else {
                     "%.1f 公里 · 骑行约 %d 分钟%s".format(km, min, via)
                 }
@@ -557,10 +746,10 @@ class MainActivity : AppCompatActivity() {
         map.animateCamera(
             CameraUpdateFactory.newLatLngBoundsRect(
                 bounds.build(),
-                dp(48),
-                dp(48),
-                dp(120),
-                card.height + dp(24)
+                dp(40),
+                dp(40),
+                minOf(findViewById<View>(R.id.topPanel).height + dp(56), resources.displayMetrics.heightPixels / 3),
+                minOf(card.height + dp(24), resources.displayMetrics.heightPixels / 2)
             )
         )
     }
@@ -613,14 +802,22 @@ class MainActivity : AppCompatActivity() {
         } else if (follow && riding) {
             map.moveCamera(CameraUpdateFactory.newLatLng(pos))
         }
-        if (first && !destLng.isNaN() && activeRoute == null) previewRoute()
+        if (first && !riding && !destLng.isNaN() && activeRoute == null) previewRoute()
         refreshWeather(false)
         refreshRouteLine(false)
     }
 
     private fun recenter() {
         follow = true
-        val loc = myGcj ?: return
+        updateStartButton()
+        if (NavService.simulating) {
+            meMarker?.position?.let { aMap?.animateCamera(CameraUpdateFactory.newLatLngZoom(it, 16f)) }
+            return
+        }
+        val loc = myGcj ?: run {
+            meta.text = "正在定位，请检查手机定位服务"
+            return
+        }
         aMap?.animateCamera(CameraUpdateFactory.newLatLngZoom(GLatLng(loc.lat, loc.lng), 16f))
     }
 
@@ -636,10 +833,14 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (!ensurePerms()) return
+        previewJob?.cancel()
         riding = true
+        expanded = false
+        viaIndex = null
+        hideKeyboard()
         follow = true
+        refreshStops()
         meta.text = "正在导航，定位发往码表"
-        (findViewById<View>(R.id.start) as TextView).text = "导航中"
         val intent = Intent(this, NavService::class.java).setAction(NavService.ACTION_NAV)
         saveStops()
         Prefs.setNavActive(this, true)
@@ -649,6 +850,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startSim() {
+        if (!devMode) return
         hideTips()
         if (Prefs.amapKey(this).isBlank()) {
             meta.text = "请先填写 Web 服务 Key"
@@ -664,13 +866,18 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (!ensurePerms()) return
+        previewJob?.cancel()
         riding = true
+        expanded = false
+        viaIndex = null
+        hideKeyboard()
         follow = true
+        refreshStops()
         meta.text = "模拟全程，拖动滑条可以改速度"
         (findViewById<View>(R.id.simulate) as TextView).text = "模拟中"
         val intent = Intent(this, NavService::class.java).setAction(NavService.ACTION_SIM)
+        Prefs.setNavActive(this, false)
         saveStops()
-        Prefs.setNavActive(this, true)
         intent.putExtra(NavService.EXTRA_DEST, destChain())
         intent.putExtra(NavService.EXTRA_NAME, destName)
         ContextCompat.startForegroundService(this, intent)
@@ -686,8 +893,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopNav() {
         riding = false
-        Prefs.setNavActive(this, false)
-        (findViewById<View>(R.id.start) as TextView).text = "开始导航"
+        expanded = true
+        hideTips()
+        hideKeyboard()
+        viaIndex = null
+        previewJob?.cancel()
+        stops.clear()
+        syncDest()
+        refreshStops()
+        redrawStopMarkers()
+        clearRouteLine()
+        activeRoute = null
+        meta.text = "搜索或点选目的地"
+        Prefs.setTrip(this, "", "", false)
         (findViewById<View>(R.id.simulate) as TextView).text = "模拟全程"
         startService(Intent(this, NavService::class.java).setAction(NavService.ACTION_STOP))
         status.text = "已结束"
@@ -794,7 +1012,8 @@ class MainActivity : AppCompatActivity() {
     private fun distText(m: Int) = if (m >= 1000) "%.1fkm".format(m / 1000.0) else "${m}m"
 
     private fun hideTips() {
-        tipsBox.visibility = View.GONE
+        searchJob?.cancel()
+        tipsScroll.visibility = View.GONE
     }
 
     private fun hideKeyboard() {
@@ -853,6 +1072,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyDevMode() {
         devMode = Prefs.devMode(this)
+        val visibility = if (devMode) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.simulate).visibility = if (riding) View.GONE else visibility
+        findViewById<View>(R.id.rateControls).visibility = visibility
+        if (!devMode && NavService.simulating) stopNav()
         if (devMode) {
             status.maxLines = 6
             status.ellipsize = null
@@ -921,9 +1144,25 @@ class MainActivity : AppCompatActivity() {
             navKickAt = android.os.SystemClock.elapsedRealtime()
             startNav()
         }
+        fun syncRemainingStops() {
+            if (!riding || destChain() == Prefs.destChain(this)) return
+            val oldSize = stops.size
+            restoreStops()
+            val index = viaIndex
+            if (index != null && index >= 0) {
+                val updated = index - (oldSize - stops.size)
+                if (updated < 0) editVia(null) else viaIndex = updated
+            }
+            redrawStopMarkers()
+            refreshStops()
+        }
+        NavService.stopsListener = { syncRemainingStops() }
+        syncRemainingStops()
         NavService.routeListener = { ride ->
-            activeRoute = ride
-            refreshRouteLine(false)
+            if (riding) {
+                activeRoute = ride
+                refreshRouteLine(false)
+            }
         }
         NavService.simListener = sim@{ point, spd ->
             speedView.text = "%.0f".format(spd)
@@ -944,6 +1183,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         NavState.unlisten(stateListener)
+        NavService.stopsListener = null
         NavService.routeListener = null
         NavService.simListener = null
         mapView?.onPause()
@@ -951,6 +1191,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("planning", !riding && stops.isNotEmpty())
         super.onSaveInstanceState(outState)
         mapView?.onSaveInstanceState(outState)
     }

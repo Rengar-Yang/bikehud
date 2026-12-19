@@ -183,7 +183,11 @@ class Speech(
     private fun send(gen: Int, frames: List<ByteArray>) {
         if (!ble.ready.get()) return
         val utt = (gen and 0xff).let { if (it == 0) 1 else it }
+        // Keep a short lead without flooding BLE or replacing a still-playing sentence.
+        val start = android.os.SystemClock.elapsedRealtime()
         for (i in frames.indices) {
+            val wait = start + (i - 8) * 60L - android.os.SystemClock.elapsedRealtime()
+            if (wait > 0) Thread.sleep(wait)
             if (!run || gen != generation.get() || pending != null || Prefs.board(context, Board.VOICE) == 0) {
                 try {
                     ble.write(Proto.speak(utt, Proto.SPEAK_ABORT, 0, ByteArray(0)), false)
@@ -201,6 +205,9 @@ class Speech(
             if (i == frames.lastIndex) flags = flags or Proto.SPEAK_END
             ble.write(Proto.speak(utt, flags, i, frames[i]), false)
         }
+        val finish = start + frames.size * 60L
+        while (run && gen == generation.get() && pending == null &&
+            android.os.SystemClock.elapsedRealtime() < finish) Thread.sleep(20)
     }
 
     private fun encode(enc: OpusEncoder, pcm: ShortArray): List<ByteArray> {

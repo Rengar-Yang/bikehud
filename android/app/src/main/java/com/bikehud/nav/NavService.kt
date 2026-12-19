@@ -23,6 +23,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Calendar
 import java.util.concurrent.CopyOnWriteArraySet
 import kotlin.math.abs
@@ -86,7 +87,8 @@ class NavService : Service() {
     private lateinit var speech: Speech
     private var loop: Job? = null
     private var mapJob: Job? = null
-    private var routeJob: Job? = null
+    @Volatile private var routeJob: Job? = null
+    @Volatile private var passedVia = 0
     private var featureJob: Job? = null
     private var wake: PowerManager.WakeLock? = null
     private var listening = false
@@ -125,6 +127,10 @@ class NavService : Service() {
     private var mapRetryAt = 0L
     private var mapReady = -1
     @Volatile private var mapForce = true
+    @Volatile private var terrainSupported = false
+    @Volatile private var terrain: Terrain? = null
+    private var terrainJob: Job? = null
+    @Volatile private var terrainRetryAt = 0L
     private var mapFails = 0
     private var prefetchAt = 0L
     private var prefetchEpoch = -1
@@ -169,8 +175,15 @@ class NavService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_SIM && !Prefs.devMode(this)) {
+            if (destText.isEmpty()) stopSelf(startId)
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             ACTION_STOP -> {
+                routeJob?.cancel()
+                destText = ""
+                route = null
                 simulating = false
                 simPoint = null
                 currentRide = null
@@ -189,10 +202,14 @@ class NavService : Service() {
             }
             ACTION_REFRESH -> mapForce = true
             ACTION_NAV, ACTION_SIM -> {
+                routeJob?.cancel()
+                routeJob = null
+                replanAt = -10000L
+                passedVia = 0
                 destText = intent.getStringExtra(EXTRA_DEST)?.trim().orEmpty()
                 val name = intent.getStringExtra(EXTRA_NAME)?.trim().orEmpty()
                 if (destText.isNotEmpty()) {
-                    Prefs.setTrip(this, destText, Prefs.destNames(this), true)
+                    Prefs.setTrip(this, destText, Prefs.destNames(this), intent.action == ACTION_NAV)
                 }
                 simulating = intent.action == ACTION_SIM
                 simAlong = 0.0
@@ -233,6 +250,7 @@ class NavService : Service() {
         if (::speech.isInitialized) speech.stop()
         loop?.cancel()
         mapJob?.cancel()
+        terrainJob?.cancel()
         routeJob?.cancel()
         featureJob?.cancel()
         ble.disconnect()
@@ -264,6 +282,7 @@ class NavService : Service() {
     }
 
     private fun onReady() {
+        terrainSupported = false
         NavState.connected = true
         mapForce = true
         weatherSentAt = 0L
@@ -317,6 +336,13 @@ class NavService : Service() {
                 NavState.battery = if (b == 0xff) -1 else b
                 NavState.charging = data[2].toInt() != 0
                 NavState.firmware = "${data[3].toInt() and 0xff}.${data[4].toInt() and 0xff}"
+                val major = data[3].toInt() and 255
+                val minor = data[4].toInt() and 255
+                val supported = major > 2 || (major == 2 && minor >= 5)
+                if (terrainSupported != supported) {
+                    terrainSupported = supported
+                    mapForce = true
+                }
                 NavState.boardFrames = (data[5].toInt() and 0xff) or ((data[6].toInt() and 0xff) shl 8)
                 NavState.changed()
             }
@@ -412,6 +438,23 @@ class NavService : Service() {
             matchEpoch = -1
         }
         riderAlong = progress?.along ?: 0.0
+        if (ride != null && progress != null && progress.offRouteM < 22 &&
+            (simulating || (loc != null && loc.hasAccuracy() && loc.accuracy <= 30f))) {
+            val index = passedVia
+            val end = ride.viaMeters.getOrNull(index)
+            if (end != null && progress.along - end in -8.0..45.0) {
+                val chain = destText
+                Handler(Looper.getMainLooper()).post {
+                    if (route !== ride || passedVia != index || destText != chain ||
+                        !chain.contains(';') || Prefs.destChain(this) != chain) return@post
+                    // Future off-route replans must not turn the rider back to a completed stop.
+                    passedVia++
+                    destText = chain.substringAfter(';')
+                    Prefs.setTrip(this, destText, Prefs.destNames(this).substringAfter('|'), !simulating)
+                    stopsListener?.invoke()
+                }
+            }
+        }
         if (!simulating) noteAltitude(loc)
         val shown = steady(here, ride, progress)
         if (ble.ready.get() && ble.mtu >= Proto.NAV_LEN + 3) {
@@ -546,26 +589,32 @@ class NavService : Service() {
                     Amap.bicycle(key, here, target)
                 }
                 val feats = RouteFeatures(built)
-                route = built
-                currentRide = built
-                features = feats
-                routeEpoch++
-                gpsGrade = 127
-                altAlong = -1.0
-                if (simulating) simAlong = 0.0
-                replanAt = SystemClock.elapsedRealtime()
+                withContext(Dispatchers.Main) {
+                    if (destText != dest) return@withContext
+                    passedVia = 0
+                    features = feats
+                    routeEpoch++
+                    gpsGrade = 127
+                    altAlong = -1.0
+                    if (simulating) simAlong = 0.0
+                    replanAt = SystemClock.elapsedRealtime()
+                    currentRide = built
+                    route = built
+                    routeListener?.invoke(built)
+                }
+                if (route !== built) return@launch
                 val km = built.distanceM / 1000.0
                 post("路线 ${"%.1f".format(km)} km")
                 featureAt = 0L
                 val main = Handler(Looper.getMainLooper())
-                main.post { routeListener?.invoke(built) }
                 try {
                     built.grade = Grade.load(built)
+                    if (!isActive || route !== built) return@launch
                     if (built.grade != null) {
                         mapForce = true
                         val up = built.grade?.ascentM ?: 0
                         if (up >= 20) post("全程爬升 ${up} 米")
-                        main.post { routeListener?.invoke(built) }
+                        main.post { if (route === built) routeListener?.invoke(built) }
                     }
                 } catch (_: Exception) {
                 }
@@ -577,6 +626,7 @@ class NavService : Service() {
                 }
                 featureAt = 0L
             } catch (e: Exception) {
+                if (!isActive || dest != destText) return@launch
                 replanAt = SystemClock.elapsedRealtime()
                 post(e.message ?: "规划失败")
             }
@@ -681,7 +731,8 @@ class NavService : Service() {
             aheadDist = hill?.let { (it.start - along).roundToInt().coerceIn(0, Proto.NONE16) } ?: Proto.NONE16,
             aheadRise = hill?.let { kotlin.math.abs(it.rise).roundToInt().coerceIn(0, 255) } ?: 0
         )
-        ble.write(Proto.nav(nav), false)
+        val totals = if (terrainSupported && ble.mtu >= Proto.NAV_LEN + 7) ride?.grade else null
+        ble.write(Proto.nav(nav, totals), false)
         maybeSpeak(nav, ride)
         NavState.speed = speedKmh
         NavState.hasRoute = ride != null
@@ -1126,6 +1177,21 @@ class NavService : Service() {
         if (::speech.isInitialized && speech.busy) return
         if (now < mapRetryAt) return
         val center = frameCenter(here)
+        if (terrainSupported && terrainJob?.isActive != true && now >= terrainRetryAt &&
+            (terrain?.distance(center) ?: Double.MAX_VALUE) > 500.0) {
+            terrainJob = scope.launch(Dispatchers.IO) {
+                try {
+                    val grid = Terrain.load(cacheDir, center)
+                    if (isActive) {
+                        terrain = grid
+                        mapForce = true
+                    }
+                } catch (e: Exception) {
+                    terrainRetryAt = SystemClock.elapsedRealtime() + 60_000
+                    android.util.Log.w("BikeHud", "Terrain unavailable", e)
+                }
+            }
+        }
         val opts = MapVec.Options(Prefs.poiMask(this), Prefs.buildings(this))
         val keys = OsmStore.keysFor(center, opts.halfM + 80)
         val amapKey = if (Prefs.amapPoi(this)) Prefs.amapKey(this) else ""
@@ -1146,7 +1212,8 @@ class NavService : Service() {
         mapJob = scope.launch {
             try {
                 val t0 = SystemClock.elapsedRealtime()
-                val packet = MapVec.build(center, here, ride, feats, along, opts)
+                val grid = terrain?.takeIf { terrainSupported && it.distance(center) <= 750.0 }
+                val packet = MapVec.build(center, here, ride, feats, along, opts, grid)
                 if (packet.raw.isEmpty()) {
                     mapEpoch = epoch
                     mapCenter = center
@@ -1273,7 +1340,7 @@ class NavService : Service() {
     }
 
     private fun notification(text: String) = NotificationCompat.Builder(this, "bikehud")
-        .setContentTitle("自行车导航")
+        .setContentTitle("BikeHud")
         .setContentText(text)
         .setSmallIcon(android.R.drawable.ic_menu_mylocation)
         .setOngoing(true)
@@ -1290,6 +1357,7 @@ class NavService : Service() {
         const val EXTRA_NAME = "name"
         const val EXTRA_KEY = "key"
         const val EXTRA_VALUE = "value"
+        var stopsListener: (() -> Unit)? = null
         var routeListener: ((RideRoute) -> Unit)? = null
         var simListener: ((LatLng, Double) -> Unit)? = null
         @Volatile var simulating = false

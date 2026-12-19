@@ -10,6 +10,9 @@
         android:layout_height="match_parent" />
 
     <LinearLayout
+        android:id="@+id/topPanel"
+        android:elevation="20dp"
+        android:focusableInTouchMode="true"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginStart="12dp"
@@ -19,47 +22,125 @@
 
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="50dp"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
             android:background="@drawable/bg_search"
-            android:elevation="6dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingStart="16dp"
-            android:paddingEnd="4dp">
+            android:paddingHorizontal="8dp">
 
-            <EditText
-                android:id="@+id/search"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:background="@android:color/transparent"
-                android:hint="搜索目的地"
-                android:imeOptions="actionSearch"
-                android:inputType="text"
-                android:singleLine="true"
-                android:textColor="@color/text"
-                android:textColorHint="@color/muted"
-                android:textSize="16sp" />
-
-            <TextView
-                android:id="@+id/settings"
-                android:layout_width="44dp"
+            <LinearLayout
+                android:id="@+id/originRow"
+                android:layout_width="match_parent"
                 android:layout_height="44dp"
-                android:gravity="center"
-                android:text="⚙"
-                android:textColor="@color/text2"
-                android:textSize="20sp" />
+                android:gravity="center_vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/origin"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:paddingStart="8dp"
+                    android:text="●  我的位置"
+                    android:textColor="@color/text"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:id="@+id/clearVia"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:paddingHorizontal="10dp"
+                    android:gravity="center"
+                    android:text="清空途经点"
+                    android:textColor="@color/text2"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/addVia"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:paddingHorizontal="10dp"
+                    android:gravity="center"
+                    android:text="＋ 途经点"
+                    android:textColor="@color/accent"
+                    android:textStyle="bold"
+                    android:textSize="15sp" />
+            </LinearLayout>
+
+            <ScrollView
+                android:id="@+id/viaScroll"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:visibility="gone">
+                <LinearLayout
+                    android:id="@+id/stopsRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+            </ScrollView>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="52dp"
+                android:gravity="center_vertical">
+                <TextView
+                    android:id="@+id/searchRole"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center"
+                    android:paddingHorizontal="8dp"
+                    android:text="终"
+                    android:textStyle="bold"
+                    android:textColor="@color/accent" />
+                <EditText
+                    android:id="@+id/search"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:background="@android:color/transparent"
+                    android:hint="想骑去哪里？"
+                    android:imeOptions="actionSearch"
+                    android:inputType="text"
+                    android:singleLine="true"
+                    android:selectAllOnFocus="true"
+                    android:saveEnabled="false"
+                    android:textColor="@color/text"
+                    android:textColorHint="@color/muted"
+                    android:textSize="16sp" />
+                <TextView
+                    android:id="@+id/clearSearch"
+                    android:layout_width="48dp"
+                    android:layout_height="match_parent"
+                    android:gravity="center"
+                    android:text="×"
+                    android:textSize="22sp"
+                    android:contentDescription="清除搜索"
+                    android:textColor="@color/text2" />
+                <TextView
+                    android:id="@+id/settings"
+                    android:layout_width="44dp"
+                    android:layout_height="match_parent"
+                    android:gravity="center"
+                    android:contentDescription="设置"
+                    android:text="⚙"
+                    android:textColor="@color/text2"
+                    android:textSize="20sp" />
+            </LinearLayout>
         </LinearLayout>
 
-        <LinearLayout
-            android:id="@+id/tips"
+        <ScrollView
+            android:id="@+id/tipsScroll"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
             android:background="@drawable/bg_search"
-            android:elevation="6dp"
-            android:orientation="vertical"
-            android:visibility="gone" />
+            android:visibility="gone">
+            <LinearLayout
+                android:id="@+id/tips"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </ScrollView>
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -70,6 +151,7 @@
         <TextView
             android:id="@+id/weather"
             android:layout_width="wrap_content"
+            android:layout_weight="1"
             android:layout_height="36dp"
             android:background="@drawable/bg_chip"
             android:elevation="6dp"
@@ -83,8 +165,8 @@
             android:textSize="13sp"
             android:visibility="gone" />
 
-        <View
-            android:layout_width="0dp"
+        <Space
+            android:layout_width="8dp"
             android:layout_height="1dp"
             android:layout_weight="1" />
 
@@ -119,6 +201,7 @@
 
     <TextView
         android:id="@+id/locate"
+        android:contentDescription="回到我的位置"
         android:layout_width="48dp"
         android:layout_height="48dp"
         android:layout_gravity="end|bottom"
@@ -171,7 +254,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="点地面、建筑或长按，都能放下目的地"
+                    android:text="搜索地点，或在地图上点选终点"
                     android:textColor="@color/text2"
                     android:textSize="14sp" />
             </LinearLayout>
@@ -201,41 +284,6 @@
                     android:textColor="@color/muted"
                     android:textSize="12sp" />
             </LinearLayout>
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-
-            <TextView
-                android:id="@+id/addVia"
-                android:layout_width="wrap_content"
-                android:layout_height="32dp"
-                android:background="@drawable/bg_chip"
-                android:gravity="center"
-                android:paddingStart="12dp"
-                android:paddingEnd="12dp"
-                android:text="加途径点"
-                android:textColor="@color/accent"
-                android:textSize="13sp" />
-
-            <HorizontalScrollView
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:layout_weight="1"
-                android:scrollbars="none">
-
-                <LinearLayout
-                    android:id="@+id/stopsRow"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal" />
-            </HorizontalScrollView>
         </LinearLayout>
 
         <LinearLayout
@@ -409,6 +457,8 @@
             android:textSize="13sp" />
 
         <LinearLayout
+            android:id="@+id/rateControls"
+            android:visibility="gone"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
@@ -456,6 +506,7 @@
 
             <Button
                 android:id="@+id/simulate"
+                android:visibility="gone"
                 android:layout_width="0dp"
                 android:layout_height="48dp"
                 android:layout_marginStart="8dp"

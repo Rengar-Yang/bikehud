@@ -33,6 +33,7 @@ typedef struct {
     float anim;    /* 秒，给路线箭头做流动动画 */
     int cx;
     int cy;
+    bool lane_view; /* 仅用于有导航且未偏航的跟车视角 */
     bool clean;
     bool erase_walked;
     bool show_names;

@@ -529,7 +529,17 @@ object OsmStore {
         }
     }
 
+    internal fun undergroundBuilding(tag: (String) -> String): Boolean {
+        fun negative(key: String) = (tag(key).toDoubleOrNull() ?: 0.0) < 0
+        return tag("location") == "underground" || tag("brunnel") == "tunnel" ||
+            tag("tunnel") in setOf("yes", "true", "1") || tag("station") == "subway" ||
+            tag("railway") == "subway" || tag("building") in setOf("subway", "underground") ||
+            tag("class") == "subway" || tag("subclass") == "subway" ||
+            negative("layer") || negative("level") || negative("render_height") || negative("height")
+    }
+
     private fun classOf(tags: JSONObject): Int? {
+        if (tags.has("building") && undergroundBuilding { tags.optString(it) }) return null
         val highway = tags.optString("highway")
         if (highway.isNotBlank()) {
             val service = tags.optString("service")
@@ -804,7 +814,7 @@ object OsmStore {
     /** 树林（成片种树）和草地、球场之类（不种树）；公园 CLS_PARK 稀疏种树 */
     const val CLS_WOOD = 16
     /** 分类变了就换前缀，旧缓存自然作废 */
-    private const val TILE_FILE = "t2_"
+    private const val TILE_FILE = "t4_"
     const val CLS_GRASS = 17
     /** 路线上的上坡、下坡，画在普通路线颜色上面。编号要小于 CLS_LABEL。 */
     const val CLS_CLIMB = 18

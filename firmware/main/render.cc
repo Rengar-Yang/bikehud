@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "esp_heap_caps.h"
+#include "lane_view.h"
 
 #define RGB(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
 
@@ -697,6 +698,55 @@ static inline void to_flat(float e, float n, float *fx, float *fy)
     *fy = (cam.rs * dx + cam.rc * dy) * cam.inv;
 }
 
+// Grid lookup in camera coordinates. Keep the camera's ground at z=0,
+// including the lateral bike-lane shift. Flat mode bypasses all height sampling.
+static struct {
+    const terrain_t *grid;
+    float x, y, rc, rs, base, gain;
+} relief;
+
+// Terrain is scenery only. Use the same plane for cached vertices, clipped
+// segments, lane paint, route overlays and the rider in both tilted views.
+static constexpr bool flat_road(int cls)
+{
+    return cls == CLS_MINOR || cls == CLS_STREET || cls == CLS_MAJOR ||
+           cls == CLS_HIGHWAY || cls == CLS_CYCLE || cls == CLS_PATH ||
+           cls == CLS_ROUTE || cls == CLS_CLIMB || cls == CLS_DESCEND;
+}
+
+static_assert(flat_road(CLS_CYCLE) && flat_road(CLS_CLIMB) && flat_road(CLS_DESCEND));
+static_assert(!flat_road(CLS_STREAM) && !flat_road(CLS_BUILDING) && !flat_road(CLS_WOOD));
+
+struct RoadPlane {
+    const terrain_t *saved;
+    explicit RoadPlane(bool enabled = true) : saved(relief.grid) {
+        if (enabled) relief.grid = nullptr;
+    }
+    ~RoadPlane() { relief.grid = saved; }
+};
+
+static void terrain_setup(const vec_geom_t *g)
+{
+    relief.grid = nullptr;
+    if (!cam.tilted || !g->terrain.valid) return;
+    const terrain_t &t = g->terrain;
+    relief.x = terrain_t::side / 2 + (cam.east - t.east) / terrain_t::step;
+    relief.y = terrain_t::side / 2 + (cam.north - t.north) / terrain_t::step;
+    if (relief.x < 1 || relief.y < 1 || relief.x > terrain_t::side - 2 || relief.y > terrain_t::side - 2) return;
+    relief.grid = &t;
+    relief.rc = cam.rc / (cam.inv * terrain_t::step);
+    relief.rs = cam.rs / (cam.inv * terrain_t::step);
+    relief.base = t.sample(relief.x, relief.y);
+    relief.gain = cam.inv * cam.tilt;
+}
+
+static inline float ground_z(float x, float y)
+{
+    float u = relief.x + relief.rc * x + relief.rs * y;
+    float v = relief.y - relief.rs * x + relief.rc * y;
+    return (relief.grid->sample(u, v) - relief.base) * relief.gain;
+}
+
 /* z 是离地高度（平面像素）。返回该处的缩放倍数，在相机后面返回 0。 */
 static inline float cam_proj(float fx, float fy, float z, float *sx, float *sy)
 {
@@ -705,7 +755,13 @@ static inline float cam_proj(float fx, float fy, float z, float *sx, float *sy)
         *sy = cam.cy - fy - z;
         return 1.0f;
     }
-    float depth = cam.d + fy * cam.ps - z * cam.pc;
+    float depth = cam.d + fy * cam.ps;
+    if (relief.grid && depth >= cam.d * CAM_NEAR) {
+        // Preserve the near clipping plane used by polygon and line clipping.
+        float dz = ground_z(fx, fy);
+        z += fminf(dz, (depth - cam.d * CAM_NEAR) * 0.85f);
+    }
+    depth -= z * cam.pc;
     if (depth < cam.d * CAM_NEAR) {
         return 0.0f;
     }
@@ -724,6 +780,43 @@ static inline int16_t clamp_px(float v)
         return -6000;
     }
     return (int16_t)lroundf(v);
+}
+
+// Draw a view-aligned mesh back to front. Logarithmic depth spacing gives
+// the foreground more detail without allocating another frame buffer.
+static void draw_terrain(void)
+{
+    if (!relief.grid) return;
+    constexpr int cols = 20;
+    struct vertex_t { int x, y; float h; };
+    vertex_t rows[2][cols + 1];
+    float far_y = 1100.0f * cam.inv;
+    float fy = far_y;
+    float last_y = fy;
+    for (int row = 0; row < 64; ++row) {
+        vertex_t *cur = rows[row & 1], *prev = rows[(row + 1) & 1];
+        float width = (cam.d + fy * cam.ps) * (VIEW_W * 0.72f / cam.d);
+        for (int i = 0; i <= cols; ++i) {
+            float fx = width * (2.0f * i / cols - 1.0f);
+            float x = 0, y = 0;
+            cam_proj(fx, fy, 0, &x, &y);
+            cur[i] = {clamp_px(x), clamp_px(y), ground_z(fx, fy)};
+            if (!row || !i) continue;
+            const vertex_t &a = prev[i-1], &b = prev[i], &c = cur[i], &d = cur[i-1];
+            float rise = (a.h + b.h - c.h - d.h) * 0.5f / (last_y - fy);
+            float cross = (b.h - a.h + c.h - d.h) * (0.25f * cols / width);
+            float slope = fminf(1.0f, (fabsf(rise) + fabsf(cross)) * 3.0f);
+            uint16_t color = blend(pal->ground, pal->park, (uint8_t)(slope * 185));
+            float light = fminf(0.4f, fmaxf(-0.4f, cross - rise * 0.45f));
+            color = blend(color, light > 0 ? pal->horizon : pal->tree, (uint8_t)(fabsf(light) * 180));
+            if (fy > 0) color = blend(color, pal->horizon, (uint8_t)(fy / far_y * 145));
+            int xs[] = {a.x, b.x, c.x, d.x}, ys[] = {a.y, b.y, c.y, d.y};
+            fill_poly(xs, ys, 4, color);
+        }
+        if (fy <= -0.58f * cam.d) break;
+        last_y = fy;
+        fy = fmaxf(-0.58f * cam.d, fy - fminf(64.0f * cam.inv, (cam.d + fy) * 0.15f));
+    }
 }
 
 /* 地图坐标（离地 z 米）到屏幕；在相机后面返回 0，否则返回缩放倍数 */
@@ -868,6 +961,25 @@ static void seg(int i, int j, int w, uint16_t c)
     seg_flat(fl_x[i], fl_y[i], fl_x[j], fl_y[j], w, c);
 }
 
+static float lane_shift;
+static void apply_lane_view(const vec_geom_t *g, const map_view_t *v)
+{
+    static float filtered, last;
+    if (!v->lane_view || cam.chase <= 0.0f) {
+        lane_shift = filtered = 0;
+        return;
+    }
+    float dt = v->anim - last;
+    last = v->anim;
+    if (dt < 0 || dt > 0.5f) dt = 0.05f;
+    float target = lane_target(g, cam.east, cam.north, cam.rc, cam.rs);
+    filtered += (target - filtered) * fminf(1.0f, dt * 3.0f);
+    float fade = v->sign_m < 0 ? 1.0f : fminf(1.0f, fmaxf(0.0f, (v->sign_m - 6.0f) / 18.0f));
+    lane_shift = filtered * cam.chase * fade;
+    cam.east += lane_shift * cam.rc;
+    cam.north -= lane_shift * cam.rs;
+}
+
 static void project_all(const vec_geom_t *g, const map_view_t *v)
 {
     if (fl_x == NULL) {
@@ -876,22 +988,25 @@ static void project_all(const vec_geom_t *g, const map_view_t *v)
         pt_ok = (uint8_t *)heap_caps_malloc(VEC_MAX_PTS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     cam_setup(v);
-    for (int i = 0; i < g->npt; i++) {
-        to_flat((float)g->pts[i].e, (float)g->pts[i].n, &fl_x[i], &fl_y[i]);
-        float sx;
-        float sy;
-        if (cam_proj(fl_x[i], fl_y[i], 0.0f, &sx, &sy) > 0.0f) {
-            pt_ok[i] = 1;
-            px_x[i] = clamp_px(sx);
-            px_y[i] = clamp_px(sy);
-        } else {
-            pt_ok[i] = 0;
-            px_x[i] = (int16_t)v->cx;
-            px_y[i] = 6000;
-        }
-    }
+    apply_lane_view(g, v);
+    terrain_setup(g);
     for (int r = 0; r < g->nroad; r++) {
         const vec_road_t *road = &g->roads[r];
+        RoadPlane plane(flat_road(road->cls));
+        for (int i = road->begin; i < road->begin + road->n; ++i) {
+            to_flat((float)g->pts[i].e, (float)g->pts[i].n, &fl_x[i], &fl_y[i]);
+            float sx;
+            float sy;
+            if (cam_proj(fl_x[i], fl_y[i], 0.0f, &sx, &sy) > 0.0f) {
+                pt_ok[i] = 1;
+                px_x[i] = clamp_px(sx);
+                px_y[i] = clamp_px(sy);
+            } else {
+                pt_ok[i] = 0;
+                px_x[i] = (int16_t)v->cx;
+                px_y[i] = 6000;
+            }
+        }
         int code = 0x0f;
         for (int k = 0; k < road->n; k++) {
             int i = road->begin + k;
@@ -1580,6 +1695,7 @@ static void draw_buildings_3d(const vec_geom_t *g, const map_view_t *v)
 
 static void draw_lines(const vec_geom_t *g, int cls, int w, uint16_t c)
 {
+    RoadPlane plane(flat_road(cls));
     for (int r = 0; r < g->nroad; r++) {
         const vec_road_t *road = &g->roads[r];
         if (road->cls != cls || !vis[r]) {
@@ -1587,7 +1703,20 @@ static void draw_lines(const vec_geom_t *g, int cls, int w, uint16_t c)
         }
         int b = road->begin;
         for (int k = 1; k < road->n; k++) {
-            seg(b + k - 1, b + k, w, c);
+            int i = b + k;
+            float ax = fl_x[i - 1], ay = fl_y[i - 1], bx = fl_x[i], by = fl_y[i];
+            if (!relief.grid || fmaxf(fabsf(bx - ax), fabsf(by - ay)) <= 48 * cam.inv) {
+                seg(i - 1, i, w, c);
+                continue;
+            }
+            int parts = 1 + (int)fminf(31, fmaxf(fabsf(bx - ax), fabsf(by - ay)) / (48 * cam.inv));
+            float x = ax, y = ay;
+            for (int j = 1; j <= parts; ++j) {
+                float t = (float)j / parts, u = ax + t * (bx - ax), v = ay + t * (by - ay);
+                seg_flat(x, y, u, v, w, c);
+                x = u;
+                y = v;
+            }
         }
     }
 }
@@ -1628,7 +1757,7 @@ static void draw_dashed(const vec_geom_t *g, int cls, int w, uint16_t c, uint16_
 
 /* ---------- 第三人称：按真实宽度画路面 ---------- */
 
-#define ROUTE_W_M 2.6f
+#define ROUTE_W_M 1.65f
 #define CHEV_RANGE_M 160.0f
 
 static bool turn_ok;
@@ -1648,7 +1777,7 @@ static inline float world_halfw(float width_m, int w_px)
 }
 
 /* 一段路面：近处画有透视的四边形加圆接头，远处窄到几像素就退回画线 */
-static void road_piece(float ax, float ay, float bx, float by, float hw, uint16_t c)
+static void road_segment(float ax, float ay, float bx, float by, float hw, uint16_t c)
 {
     if (ay > cam.far_fy && by > cam.far_fy) {
         return;
@@ -1672,8 +1801,28 @@ static void road_piece(float ax, float ay, float bx, float by, float hw, uint16_
     disk_flat(bx, by, hw, c);
 }
 
+// Long, simplified polylines need intermediate heights on rolling terrain.
+static void road_piece(float ax, float ay, float bx, float by, float hw, uint16_t c)
+{
+    if (!relief.grid || (ay > cam.far_fy && by > cam.far_fy)) {
+        road_segment(ax, ay, bx, by, hw, c);
+        return;
+    }
+    float span = fmaxf(fabsf(bx - ax), fabsf(by - ay));
+    int count = 1 + (int)fminf(31, span / (48.0f * cam.inv));
+    float x = ax, y = ay;
+    for (int i = 1; i <= count; ++i) {
+        float t = (float)i / count;
+        float u = ax + (bx - ax) * t, v = ay + (by - ay) * t;
+        road_segment(x, y, u, v, hw, c);
+        x = u;
+        y = v;
+    }
+}
+
 static void draw_roads_world(const vec_geom_t *g, int cls, float width_m, int w_px, uint16_t c)
 {
+    RoadPlane plane(flat_road(cls));
     float hw = world_halfw(width_m, w_px);
     for (int r = 0; r < g->nroad; r++) {
         const vec_road_t *road = &g->roads[r];
@@ -1690,6 +1839,7 @@ static void draw_roads_world(const vec_geom_t *g, int cls, float width_m, int w_
 /* 路中间的虚线，只画近处 */
 static void draw_lane_marks(const vec_geom_t *g, int cls, uint16_t c)
 {
+    RoadPlane plane(flat_road(cls));
     if (cam.chase < 0.6f) {
         return;
     }
@@ -1742,7 +1892,7 @@ static void draw_chevron(float e, float n, float ue, float un, uint16_t c)
     float px[6];
     float py[6];
     for (int i = 0; i < 6; i++) {
-        float lat = shape[i][0];
+        float lat = shape[i][0] * 0.75f;
         float fwd = shape[i][1];
         to_flat(e + ue * fwd + un * lat, n + un * fwd - ue * lat, &px[i], &py[i]);
     }
@@ -1757,6 +1907,7 @@ static bool route_cls(int cls)
 /* 路线：找离观察点最近的线段，之前的算已走。上坡下坡和路线是同一条折线，只是颜色不同。 */
 static void draw_route(const vec_geom_t *g, const map_view_t *v, int w)
 {
+    RoadPlane plane;
     turn_ok = false;
     int best_r = -1;
     int best_k = 0;
@@ -1984,6 +2135,7 @@ static void draw_air_chevron(float e, float n, float fx, float fy, float ix, flo
 /* 第三人称：竖着贴在转进去那条路的外侧边缘，一排 >>> 或 <<<，可以骑过去。 */
 static void draw_turn_sign(const map_view_t *v)
 {
+    RoadPlane plane;
     if (!sign_ok || !sign_dir_ok || cam.chase < 0.5f || v->sign_mnv < 2 || v->sign_mnv > 6) {
         return;
     }
@@ -2020,6 +2172,7 @@ bool rd_turn_point(float *east, float *north)
 /* 立体箭头：fx/fy 是平面坐标下的四个角，zt 是厚度，shadow 是影子偏移，单位都是平面像素 */
 static void arrow_3d(const float *fx, const float *fy, float zt, float shadow)
 {
+    RoadPlane plane;
     float sx[4], sy[4];
     int gx[4], gy[4], tx[4], ty[4];
     for (int i = 0; i < 4; i++) {
@@ -2257,6 +2410,7 @@ static void place_pois(const vec_geom_t *g, const map_view_t *v, const rect_t *a
             }
             int x;
             int y;
+            RoadPlane plane((p->flags & 1) || p->type == POI_LIGHT || p->type == POI_CAMERA || p->type == POI_LIMIT);
             float k = world_to_screen_z((float)p->e, (float)p->n, lift, &x, &y);
             if (k < kmin_icon) {
                 continue;
@@ -2286,6 +2440,7 @@ static void place_pois(const vec_geom_t *g, const map_view_t *v, const rect_t *a
             }
             int x;
             int y;
+            RoadPlane plane((p->flags & 1) || p->type == POI_LIGHT || p->type == POI_CAMERA || p->type == POI_LIMIT);
             float k = world_to_screen_z((float)p->e, (float)p->n, lift, &x, &y);
             if (k < kmin_name) {
                 continue;
@@ -2361,6 +2516,7 @@ void rd_map(const vec_geom_t *g, const map_view_t *v, const rect_t *avoid, int n
     }
     project_all(g, v);
     draw_sky();
+    draw_terrain();
     float z = 1.55f / v->mpp;
     if (z < 0.5f) {
         z = 0.5f;
@@ -2430,8 +2586,21 @@ void rd_map(const vec_geom_t *g, const map_view_t *v, const rect_t *avoid, int n
     if (buildings_3d && cam.chase > 0.35f) {
         draw_buildings_3d(g, v);
     }
+    // Keep route, moving chevrons and turn signs together under the rider.
+    float eye_e = cam.east, eye_n = cam.north;
+    if (lane_shift != 0.0f) {
+        cam.east = v->east;
+        cam.north = v->north;
+        for (int r = 0; r < g->nroad; ++r) {
+            const vec_road_t &road = g->roads[r];
+            if (!route_cls(road.cls)) continue;
+            for (int k = 0; k < road.n; ++k) fl_x[road.begin + k] += lane_shift * cam.inv;
+        }
+    }
     draw_route(g, v, w_route);
     draw_turn_sign(v);
+    cam.east = eye_e;
+    cam.north = eye_n;
     if (!v->clean) {
         place_pois(g, v, avoid, navoid, labels, nlabels);
     }

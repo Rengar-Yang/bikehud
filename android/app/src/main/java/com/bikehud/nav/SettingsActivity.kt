@@ -123,7 +123,7 @@ class SettingsActivity : AppCompatActivity() {
             })
         }
         content.addView(grid)
-        content.addView(text("底图来自 OpenFreeMap 矢量瓦片（国内可直连）；红绿灯、电子眼、超市、地铁站来自高德，需要填写 Web 服务 Key 并打开「高德兴趣点」。", 12f, MUTED).apply {
+        content.addView(text("地形来自 Mapzen Terrain Tiles（AWS），仅在码表倾斜视角显示。底图来自 OpenFreeMap 矢量瓦片（国内可直连）；红绿灯、电子眼、超市、地铁站来自高德，需要填写 Web 服务 Key 并打开「高德兴趣点」。", 12f, MUTED).apply {
             setPadding(0, dp(6), 0, 0)
         })
 

@@ -59,6 +59,7 @@ static struct {
     uint8_t ahead_kind;
     uint16_t ahead_dist;
     uint8_t ahead_rise;
+    uint16_t ascent_m, descent_m;
 
     /* 正在接收的压缩帧 */
     bool have_meta;
@@ -201,12 +202,20 @@ static void rd_name(reader_t *r, char *out)
 static bool parse_geom(vec_geom_t *g, const uint8_t *buf, uint32_t len)
 {
     reader_t r = {buf, len, 0, false};
+    g->terrain.valid = false;
     int npt = 0;
     int nroad = 0;
     int nlabel = 0;
     int npoi = 0;
     while (r.i < r.len && !r.bad) {
         uint8_t cls = rd_byte(&r);
+        if (cls == CLS_TERRAIN) {
+            if (r.len - r.i != terrain_t::bytes) return false;
+            // Invalid DEM values should not discard valid streets and route data.
+            g->terrain.decode(buf + r.i, r.len - r.i);
+            r.i += terrain_t::bytes;
+            continue;
+        }
         if (cls == CLS_LABEL) {
             int32_t e = rd_zz(&r);
             int32_t n = rd_zz(&r);
@@ -378,6 +387,8 @@ static void on_nav(const uint8_t *data, uint16_t len)
     if (len < 57) {
         return;
     }
+    s.ascent_m = len >= 81 ? rd_u16(data + 77) : NAV_NONE16;
+    s.descent_m = len >= 81 ? rd_u16(data + 79) : NAV_NONE16;
     s.has_nav = true;
     s.nav_us = esp_timer_get_time();
     s.nav_seq++;
@@ -639,6 +650,8 @@ void nav_copy_view(nav_view_t *out)
     out->ahead_kind = s.ahead_kind;
     out->ahead_dist = s.ahead_dist;
     out->ahead_rise = s.ahead_rise;
+    out->ascent_m = s.ascent_m;
+    out->descent_m = s.descent_m;
     xSemaphoreGive(s.mu);
 }
 

@@ -26,7 +26,7 @@
 #define VIEW_H 240
 
 #define FW_VER_MAJOR 2
-#define FW_VER_MINOR 3
+#define FW_VER_MINOR 6
 
 /* 一帧地图：道路、街区、水系、建筑、地名和兴趣点。都在 PSRAM 里。 */
 #define VEC_MAX_PTS 20000
@@ -60,6 +60,7 @@
 #define CLS_POI 21
 /* 带高度的建筑：cls, 高度(米), n, 点... ；解析后按 CLS_BUILDING 存 */
 #define CLS_BUILDING_H 22
+#define CLS_TERRAIN 23
 
 #define POI_LIGHT 1
 #define POI_CAMERA 2

@@ -1114,6 +1114,7 @@ static void render_map_page(const nav_view_t *nav, const hud_flags_t *hf, const 
     v.mpp = mpp * powf(rd_chase_mpp() / mpp, chase);
     v.tilt = tilt;
     v.chase = chase;
+    v.lane_view = nav->fresh && hf->route && !(nav->flags & (NAV_FLAG_OFFROUTE | NAV_FLAG_REROUTE));
     v.turn_m = hf->show_turn ? (float)nav->dist_turn_m : -1.0f;
     v.sign_m = (hf->route && nav->sign_dist_m != NAV_NONE16 && nav->sign_mnv >= 2 && nav->sign_mnv <= 6)
                    ? (float)nav->sign_dist_m
@@ -1382,6 +1383,24 @@ static const char *route_line2(const nav_view_t *nav, char *buf, size_t n)
         snprintf(note, sizeof(note), "前方%s坡%um", nav->ahead_kind == 1 ? "上" : "下", (unsigned)nav->ahead_dist);
     }
     const char *name = cue_name(nav);
+    // Alternate the flat-map summary with the street name. Never displace an imminent turn.
+    if (view_lin <= 0.002f && nav->fresh && !(nav->flags & NAV_FLAG_OFFROUTE) &&
+        !(is_turn(nav->maneuver) && nav->dist_turn_m < 100) && (esp_timer_get_time() / 5000000) % 2) {
+        bool totals = nav->ascent_m != NAV_NONE16 && nav->descent_m != NAV_NONE16;
+        char height[28] = {};
+        if (have_geom && geom->terrain.contains(disp_e, disp_n)) {
+            snprintf(height, sizeof(height), "海拔%dm", (int)lroundf(geom->terrain.altitude(disp_e, disp_n)));
+        }
+        if (totals) {
+            snprintf(buf, n, "%s%s+%um -%um", height[0] ? height : note,
+                     height[0] || note[0] ? "  " : "", (unsigned)nav->ascent_m, (unsigned)nav->descent_m);
+            return buf;
+        }
+        if (height[0]) {
+            snprintf(buf, n, "%s  %s", height, note);
+            return buf;
+        }
+    }
     if (!note[0]) {
         return name;
     }
@@ -1542,7 +1561,11 @@ static void update_map_labels(const nav_view_t *nav, const hud_flags_t *hf, cons
         if (game) {
             snprintf(buf, sizeof(buf), "%s 最高%.0f", b, max_kmh);
         } else {
-            snprintf(buf, sizeof(buf), "本次 %s  最高 %.0fkm/h", b, max_kmh);
+            if (view_lin <= 0.002f && have_geom && geom->terrain.contains(disp_e, disp_n)) {
+                snprintf(buf, sizeof(buf), "本次 %s  海拔%dm", b, (int)lroundf(geom->terrain.altitude(disp_e, disp_n)));
+            } else {
+                snprintf(buf, sizeof(buf), "本次 %s  最高 %.0fkm/h", b, max_kmh);
+            }
         }
         set_text(lbl_line2, buf);
     }

@@ -39,13 +39,14 @@ object MapVec {
     private const val CLS_BUILDING_H = 22
     private class PoiOut(val type: Int, val e: Int, val n: Int, val value: Int, val flags: Int, val name: String, val score: Double)
 
-    fun build(
+    internal fun build(
         center: LatLng,
         rider: LatLng,
         route: RideRoute?,
         features: RouteFeatures?,
         riderAlong: Double,
-        opts: Options
+        opts: Options,
+        terrain: Terrain? = null
     ): Packet {
         val cosLat = cos(Math.toRadians(center.lat))
         val kx = 111320.0 * cosLat
@@ -59,6 +60,11 @@ object MapVec {
         fun ex(x: Int) = (x / 1e7 - center.lng) * kx
         fun ny(y: Int) = (y / 1e7 - center.lat) * ky
 
+        val spots = ArrayList<Spot>()
+        for (k in keys) OsmStore.amap(k)?.let { spots.addAll(it) }
+        val stations = (spots.asSequence() + tiles.asSequence().flatMap { it.spots.asSequence() })
+            .filter { it.type == Poi.SUBWAY }
+            .map { ex(it.x) to ny(it.y) }.distinct().toList()
         val cands = ArrayList<Cand>()
         val roadNames = HashMap<String, Triple<Double, Double, Double>>()
         val seenWays = HashSet<Long>()
@@ -85,6 +91,12 @@ object MapVec {
                 if (maxE < -half - pad || minE > half + pad || maxN < -half - pad || minN > half + pad) continue
                 val area = isArea(w.cls)
                 if (area) {
+                    // Some tiles strip underground tags. Only suppress low, platform-sized
+                    // footprints containing a station, never all buildings near an entrance.
+                    if (w.cls == OsmStore.CLS_BUILDING && w.speed <= 5 && n >= 3 &&
+                        maxOf(maxE - minE, maxN - minN) >= 80 && stations.any { (x, y) ->
+                            x in minE..maxE && y in minN..maxN && containsStation(es, ns, x, y)
+                        }) continue
                     if (maxE - minE > 6000 || maxN - minN > 6000) continue
                     if (w.cls == OsmStore.CLS_BUILDING && maxE - minE < 4 && maxN - minN < 4) continue
                     val d = distTo(es, ns, riderE, riderN)
@@ -136,7 +148,7 @@ object MapVec {
             shapes += (np + 253) / 254
         }
 
-        val pois = collectPois(keys, tiles, features, riderAlong, center, kx, ky, riderE, riderN, half, opts)
+        val pois = collectPois(spots, tiles, features, riderAlong, center, kx, ky, riderE, riderN, half, opts)
         var poiCount = 0
         for (p in pois) {
             if (poiCount >= MAX_POIS || buf.size() > MAX_RAW - 2000) break
@@ -171,11 +183,22 @@ object MapVec {
             zz(buf, n.roundToInt())
             name(buf, nm)
         }
+        // Optional record 23, negotiated with firmware 2.5+. Fixed 49 x 49, signed LE metres.
+        if (terrain != null && buf.size() > 0 && buf.size() + 5 + terrain.meters.size * 2 <= MAX_RAW) {
+            fun i16(v: Int) {
+                buf.write(v and 255)
+                buf.write((v ushr 8) and 255)
+            }
+            buf.write(23)
+            i16(((terrain.center.lng - center.lng) * kx).roundToInt())
+            i16(((terrain.center.lat - center.lat) * ky).roundToInt())
+            terrain.meters.forEach { i16(it.toInt()) }
+        }
         return Packet(buf.toByteArray(), shapes, points, poiCount, labels.size, tiles.size, keys.size)
     }
 
     private fun collectPois(
-        keys: List<Long>,
+        spots: MutableList<Spot>,
         tiles: List<Tile>,
         features: RouteFeatures?,
         riderAlong: Double,
@@ -206,8 +229,6 @@ object MapVec {
             }
         }
 
-        val spots = ArrayList<Spot>()
-        for (k in keys) OsmStore.amap(k)?.let { spots.addAll(it) }
         val amapCount = spots.size
         for (t in tiles) {
             for (s in t.spots) {
@@ -422,6 +443,17 @@ object MapVec {
         OsmStore.CLS_PATH -> 1.5
         OsmStore.CLS_BLOCK -> 1.6
         else -> 2.2
+    }
+
+    private fun containsStation(xs: DoubleArray, ys: DoubleArray, x: Double, y: Double): Boolean {
+        var hit = false
+        var j = xs.lastIndex
+        for (i in xs.indices) {
+            if ((ys[i] > y) != (ys[j] > y) &&
+                x < xs[i] + (xs[j] - xs[i]) * (y - ys[i]) / (ys[j] - ys[i])) hit = !hit
+            j = i
+        }
+        return hit
     }
 
     private fun inside(e: Double, n: Double, half: Double) = e >= -half && e <= half && n >= -half && n <= half

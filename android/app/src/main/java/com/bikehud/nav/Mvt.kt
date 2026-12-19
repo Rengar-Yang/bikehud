@@ -116,7 +116,8 @@ object Mvt {
                         for (p in parts(2)) ways.add(OsmStore.makeWay(base + seq++, OsmStore.CLS_NAMELINE, 0, nm, p))
                     }
                     "building" -> if (f.type == 3) {
-                        val h = ((tags["render_height"] as? Long) ?: 0L).coerceIn(0L, 255L).toInt()
+                        if (OsmStore.undergroundBuilding { tags[it]?.toString().orEmpty() }) continue
+                        val h = (tags["render_height"] as? Number)?.toInt()?.coerceIn(0, 255) ?: 0
                         for (p in parts(4)) ways.add(OsmStore.makeWay(base + seq++, OsmStore.CLS_BUILDING, h, "", p))
                     }
                     "water" -> if (f.type == 3 && str(tags, "brunnel") != "tunnel") {
@@ -186,6 +187,8 @@ object Mvt {
             val k = r.varint().toInt()
             v = when (k shr 3) {
                 1 -> r.string()
+                2 -> java.nio.ByteBuffer.wrap(r.b, r.p, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).float.also { r.p += 4 }
+                3 -> java.nio.ByteBuffer.wrap(r.b, r.p, 8).order(java.nio.ByteOrder.LITTLE_ENDIAN).double.also { r.p += 8 }
                 4, 5 -> r.varint()
                 6 -> r.varint().let { (it ushr 1) xor -(it and 1) }
                 7 -> r.varint() != 0L
@@ -297,7 +300,8 @@ object Mvt {
             "primary", "secondary" -> OsmStore.CLS_MAJOR
             "tertiary", "minor", "busway" -> OsmStore.CLS_STREET
             "service" -> if (str(tags, "service") in setOf("parking_aisle", "driveway")) null else OsmStore.CLS_MINOR
-            "track" -> OsmStore.CLS_PATH
+            "cycleway" -> OsmStore.CLS_CYCLE
+            "track" -> if (str(tags, "bicycle") == "designated") OsmStore.CLS_CYCLE else OsmStore.CLS_PATH
             "path" -> when {
                 sub == "cycleway" || str(tags, "bicycle") == "designated" -> OsmStore.CLS_CYCLE
                 sub == "steps" || sub == "platform" -> null

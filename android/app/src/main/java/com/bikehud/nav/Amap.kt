@@ -32,7 +32,9 @@ data class RideRoute(
     val durationSec: Double,
     val points: List<LatLng>,
     val cum: List<Double>,
-    val steps: List<RideStep>
+    val steps: List<RideStep>,
+    // End of each intermediate leg, measured on the joined polyline.
+    val viaMeters: List<Double> = emptyList()
 ) {
     /** 路线出来之后补上，取不到高程时保持 null。 */
     @Volatile var grade: GradeProfile? = null
@@ -487,6 +489,7 @@ object Amap {
         val pts = ArrayList<LatLng>()
         val steps = ArrayList<RideStep>()
         var duration = 0.0
+        val legEnds = ArrayList<Int>()
         for (part in parts) {
             val skip = if (pts.isNotEmpty() && part.points.isNotEmpty() &&
                 pts.last().lng == part.points.first().lng && pts.last().lat == part.points.first().lat
@@ -496,6 +499,7 @@ object Amap {
             for (step in part.steps) {
                 steps.add(step.copy(endIndex = startIndex + (step.endIndex - skip)))
             }
+            legEnds.add(pts.lastIndex)
             duration += part.durationSec
         }
         val cum = ArrayList<Double>(pts.size)
@@ -512,7 +516,7 @@ object Amap {
                 steps[i] = steps[i].copy(startAlong = startAt, endAlong = cum[endAt], endIndex = endAt)
             }
         }
-        return RideRoute(cum.lastOrNull() ?: 0.0, duration, pts, cum, steps)
+        return RideRoute(cum.lastOrNull() ?: 0.0, duration, pts, cum, steps, legEnds.dropLast(1).map { cum[it] })
     }
 
     /** 驾车路线的一段：折线、这段里的红绿灯个数、段尾是否转弯。 */

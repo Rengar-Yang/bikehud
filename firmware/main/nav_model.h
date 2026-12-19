@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "board.h"
+#include "terrain.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -65,6 +66,7 @@ typedef struct {
     uint8_t ahead_kind;
     uint16_t ahead_dist;
     uint8_t ahead_rise;
+    uint16_t ascent_m, descent_m;
 } nav_view_t;
 
 enum {
@@ -108,6 +110,7 @@ typedef struct {
 } vec_poi_t;
 
 typedef struct {
+    terrain_t terrain;
     vec_pt_t pts[VEC_MAX_PTS];
     vec_road_t roads[VEC_MAX_ROADS];
     vec_label_t labels[VEC_MAX_LABELS];
